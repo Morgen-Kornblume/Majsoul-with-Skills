@@ -162,13 +162,14 @@ export interface NextRoundInfo {
 }
 
 export interface RoundResultView {
-  reason: 'tsumo' | 'ron' | 'draw' | 'abortive';
+  reason: 'tsumo' | 'ron' | 'nagashi' | 'draw' | 'abortive';
   winners: WinnerInfo[];
   loserSeat: number | null;
   via?: 'chankan' | 'robbing-kita' | 'robbing-ankan';
   delta: number[];
   tenpaiSeats: number[];
   notenSeats: number[];
+  nagashiSeats?: number[];
   abortiveReason?: 'nine-terminals' | 'four-winds' | 'four-riichi' | 'four-kans';
   revealed: RevealedHand[];
   honbaBefore: number;
@@ -202,6 +203,7 @@ export interface GamePush {
   roomId: string;
   rules: GameRules;
   mySeat: number;
+  spectator: boolean;
   stage: GameStage;
   round: RoundView | null;
   actions: ActionsView;
@@ -221,12 +223,21 @@ export interface RoomPlayerView {
   isHost: boolean;
 }
 
+export interface SpectatorView {
+  name: string;
+  connected: boolean;
+}
+
 export interface RoomView {
   id: string;
   rules: GameRules;
   hostSeat: number;
   phase: 'waiting' | 'playing' | 'finished';
   players: (RoomPlayerView | null)[];
+  spectators: SpectatorView[];
+  spectatorCount: number;
+  allowSpectators: boolean;
+  hasPassword: boolean;
   createdAt: number;
   mySeat: number;
 }
@@ -239,7 +250,84 @@ export interface LobbyRoomSummary {
   bots: number;
   total: number;
   emptySeats: number;
+  phase: 'waiting' | 'playing';
+  allowSpectators: boolean;
+  hasPassword: boolean;
+  joinable: boolean;
+  spectatorCount: number;
   createdAt: number;
+}
+
+export interface AuthUser {
+  id: number;
+  username: string;
+  nickname: string;
+  role: 'user' | 'admin';
+  isGuest: boolean;
+  createdAt: string;
+  lastLoginAt: string | null;
+}
+
+export interface UserStats {
+  matches: number;
+  wins: number;
+  winRate: number;
+  avgRank: number | null;
+  bestScore: number | null;
+}
+
+export interface BehaviorLogView {
+  id: number;
+  userId: number | null;
+  username: string | null;
+  action: string;
+  detail: string | null;
+  ip: string | null;
+  userAgent: string | null;
+  createdAt: string;
+}
+
+export interface MatchPlayerSummary {
+  seat: number;
+  name: string;
+  isBot: boolean;
+  isYou: boolean;
+  points: number;
+  rank: number;
+  uma: number;
+  finalScore: number;
+}
+
+export interface MatchSummary {
+  id: number;
+  roomCode: string;
+  rules: GameRules;
+  startedAt: string;
+  endedAt: string;
+  finalRoundLabel: string;
+  endReasonCode: string;
+  endReason: string;
+  roundsPlayed: number;
+  eventCount: number;
+  players: MatchPlayerSummary[];
+  myResult: { rank: number; points: number; finalScore: number; uma: number } | null;
+}
+
+export interface MatchEventView {
+  seq: number;
+  roundWind: number | null;
+  handNumber: number | null;
+  honba: number | null;
+  type: string;
+  seat: number | null;
+  summary: string;
+  payload?: any;
+  createdAt: string;
+}
+
+export interface MatchDetail extends MatchSummary {
+  finalResult: FinalResultView;
+  events: MatchEventView[];
 }
 
 export type GameAction =

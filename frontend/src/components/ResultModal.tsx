@@ -71,7 +71,7 @@ function ScoreChips({ score }: { score: ScoreResult }) {
 }
 
 function HandDisplay({ winner }: { winner: WinnerInfo }) {
-  const winIndex = winner.hand.lastIndexOf(winner.winningTile);
+  const winIndex = winner.winningTile ? winner.hand.lastIndexOf(winner.winningTile) : -1;
   const showKita = winner.kita.length > 0;
   return (
     <div className="result-hand">
@@ -109,9 +109,11 @@ function HandDisplay({ winner }: { winner: WinnerInfo }) {
 
 function WinnerBlock({ game, winner, loserSeat }: { game: GamePush; winner: WinnerInfo; loserSeat: number | null }) {
   const score = winner.score;
-  const winLabel = winner.tsumo ? '自摸' : '荣和';
-  const viaLabel =
-    game.roundResult?.via === 'chankan'
+  const isNagashi = winner.winningTile === '';
+  const winLabel = isNagashi ? '流局满贯' : winner.tsumo ? '自摸' : '荣和';
+  const viaLabel = isNagashi
+    ? '流局满贯'
+    : game.roundResult?.via === 'chankan'
       ? '抢杠'
       : game.roundResult?.via === 'robbing-kita'
         ? '抢北'
@@ -126,22 +128,32 @@ function WinnerBlock({ game, winner, loserSeat }: { game: GamePush; winner: Winn
       : `${score.han}番 ${score.fu}符${limitText ? ` · ${limitText}` : ''}`;
 
   return (
-    <div className={`winner-card ${score.yakuman.length > 0 ? 'is-yakuman' : ''}`}>
+    <div className={`winner-card ${score.yakuman.length > 0 ? 'is-yakuman' : ''} ${isNagashi ? 'is-nagashi' : ''}`}>
       <div className="winner-head">
         <div className="winner-who">
           <span className={`wind-badge wind-${p?.wind ?? 0}`}>{windName(p?.wind ?? 0)}</span>
           <div>
             <div className="winner-name">
               {p?.name ?? `座位 ${winner.seat + 1}`}
-              {winner.seat === game.mySeat && <span className="badge teal">你</span>}
+              {winner.seat === game.mySeat && !game.spectator && <span className="badge teal">你</span>}
               <span className={`win-method ${winner.tsumo ? 'tsumo' : 'ron'}`}>{viaLabel || winLabel}</span>
             </div>
             <div className="winner-sub">
-              和了牌 {tileLabel(winner.winningTile)}
-              {loserSeat != null && (
+              {isNagashi ? (
                 <>
+                  荒牌流局 · 牌河全幺九且未被鸣牌
                   <span className="dot-sep">·</span>
-                  放铳 {seatName(game, loserSeat)}
+                  本局按流局处理（庄家听牌连庄，本场 +1）
+                </>
+              ) : (
+                <>
+                  和了牌 {tileLabel(winner.winningTile)}
+                  {loserSeat != null && (
+                    <>
+                      <span className="dot-sep">·</span>
+                      放铳 {seatName(game, loserSeat)}
+                    </>
+                  )}
                 </>
               )}
               {p && (
@@ -159,7 +171,7 @@ function WinnerBlock({ game, winner, loserSeat }: { game: GamePush; winner: Winn
             <small>点</small>
           </div>
           <div className="winner-pay-label">
-            {winner.tsumo ? `自摸 ${score.pointsLabel}` : '荣和'}
+            {isNagashi ? `流局满贯 ${score.pointsLabel}` : winner.tsumo ? `自摸 ${score.pointsLabel}` : '荣和'}
             {score.honbaBonus > 0 ? ` · 含本场 +${formatPoints(score.honbaBonus)}` : ''}
           </div>
         </div>
@@ -246,7 +258,8 @@ function FinalModal({
   onError: (message: string) => void;
 }) {
   const [rematching, setRematching] = useState(false);
-  const isHost = Boolean(room.players[room.mySeat]?.isHost);
+  const spectating = game.spectator;
+  const isHost = !spectating && Boolean(room.players[room.mySeat]?.isHost);
   const top = final.standings[0];
 
   const rematch = async () => {
@@ -290,7 +303,7 @@ function FinalModal({
               </span>
               <span className="standing-name">
                 {s.name}
-                {s.seat === game.mySeat && <span className="badge teal">你</span>}
+                {!spectating && s.seat === game.mySeat && <span className="badge teal">你</span>}
                 {s.isBot && <span className="badge slate">电脑</span>}
               </span>
               <span className="standing-points">{formatPoints(s.points)}</span>
@@ -310,20 +323,37 @@ function FinalModal({
         )}
 
         <div className="result-footer final-footer">
-          {isHost ? (
-            <button type="button" className="primary-btn big" onClick={() => void rematch()} disabled={rematching || busy}>
-              {rematching ? '正在开始…' : '再来一局'}
-              <span className="btn-arrow">→</span>
-            </button>
+          {spectating ? (
+            <>
+              <div className="waiting-note">
+                <span className="pulse-dot" />
+                观战结束，感谢观看
+              </div>
+              <button type="button" className="secondary-btn big" onClick={onLeave}>
+                退出观战
+              </button>
+            </>
+          ) : isHost ? (
+            <>
+              <button type="button" className="primary-btn big" onClick={() => void rematch()} disabled={rematching || busy}>
+                {rematching ? '正在开始…' : '再来一局'}
+                <span className="btn-arrow">→</span>
+              </button>
+              <button type="button" className="secondary-btn big" onClick={onLeave}>
+                返回大厅
+              </button>
+            </>
           ) : (
-            <div className="waiting-note">
-              <span className="pulse-dot" />
-              等待房主开始下一场…
-            </div>
+            <>
+              <div className="waiting-note">
+                <span className="pulse-dot" />
+                等待房主开始下一场…
+              </div>
+              <button type="button" className="secondary-btn big" onClick={onLeave}>
+                返回大厅
+              </button>
+            </>
           )}
-          <button type="button" className="secondary-btn big" onClick={onLeave}>
-            返回大厅
-          </button>
         </div>
       </div>
     </div>
@@ -343,10 +373,28 @@ export default function ResultModal({ game, room, busy, onAction, onLeave, onErr
 
   const isDraw = result.reason === 'draw';
   const isAbortive = result.reason === 'abortive';
-  const isHost = Boolean(room.players[room.mySeat]?.isHost);
-  const seal = isAbortive ? '流' : isDraw ? '流' : '和';
-  const kicker = isAbortive ? 'ABORTIVE DRAW' : isDraw ? 'EXHAUSTIVE DRAW' : 'AGARI';
-  const title = isAbortive ? '途中流局' : isDraw ? '流局' : result.winners.length > 1 ? '多家和了' : '和了';
+  const isNagashi = result.reason === 'nagashi';
+  const spectating = game.spectator;
+  const isHost = !spectating && Boolean(room.players[room.mySeat]?.isHost);
+  const seal = isAbortive || isDraw ? '流' : isNagashi ? '满' : '和';
+  const kicker = isAbortive
+    ? 'ABORTIVE DRAW'
+    : isDraw
+      ? 'EXHAUSTIVE DRAW'
+      : isNagashi
+        ? 'NAGASHI MANGAN'
+        : 'AGARI';
+  const title = isAbortive
+    ? '途中流局'
+    : isDraw
+      ? '流局'
+      : isNagashi
+        ? result.winners.length > 1
+          ? '多家流局满贯'
+          : '流局满贯'
+        : result.winners.length > 1
+          ? '多家和了'
+          : '和了';
 
   const myReady = game.readySeats.includes(game.mySeat);
   const humanPlayers = rr.players.filter((p) => !p.isBot);
@@ -357,7 +405,7 @@ export default function ResultModal({ game, room, busy, onAction, onLeave, onErr
     <div className="result-backdrop">
       <div className={`result-modal result-${result.reason}`}>
         <div className="result-hero">
-          <div className={`result-seal ${isDraw || isAbortive ? 'draw' : ''}`}>{seal}</div>
+          <div className={`result-seal ${isDraw || isAbortive ? 'draw' : isNagashi ? 'nagashi' : ''}`}>{seal}</div>
           <div className="result-title-wrap">
             <div className="panel-kicker">
               {kicker} · {rr.roundLabel} · {result.honbaBefore}本场
@@ -388,7 +436,7 @@ export default function ResultModal({ game, room, busy, onAction, onLeave, onErr
             <div className="delta-title">本局点数变化{result.sticksAwarded ? '（含供托）' : ''}</div>
             <div className="delta-items">
               {rr.players.map((p: ClientPlayerView) => (
-                <div key={p.seat} className={`delta-item ${p.seat === game.mySeat ? 'is-me' : ''}`}>
+                <div key={p.seat} className={`delta-item ${!spectating && p.seat === game.mySeat ? 'is-me' : ''}`}>
                   <span className={`wind-badge small wind-${p.wind}`}>{windName(p.wind)}</span>
                   <span className="delta-name">{p.name}</span>
                   <b className={result.delta[p.seat] > 0 ? 'plus' : result.delta[p.seat] < 0 ? 'minus' : ''}>
@@ -419,27 +467,38 @@ export default function ResultModal({ game, room, busy, onAction, onLeave, onErr
               <span>终局结算中…</span>
             )}
           </div>
-          <div className="result-ready-area">
-            <div className="ready-status">
-              已准备 {readyHumans}/{humanPlayers.length}
-              {seconds > 0 && <span> · {seconds} 秒后自动继续</span>}
+          {spectating ? (
+            <div className="result-ready-area spectator-footer">
+              <div className="ready-status">
+                观战中{seconds > 0 ? ` · ${seconds} 秒后自动进入下一局` : ''} · 等待玩家继续
+              </div>
+              <button type="button" className="secondary-btn big" onClick={onLeave}>
+                退出观战
+              </button>
             </div>
-            {myReady ? (
-              <button type="button" className="secondary-btn big" disabled>
-                {isHost && readyHumans >= humanPlayers.length ? '正在进入下一局…' : '已准备，等待其他玩家…'}
-              </button>
-            ) : (
-              <button
-                type="button"
-                className="primary-btn big"
-                onClick={() => onAction({ type: 'ready' })}
-                disabled={busy}
-              >
-                继续下一局
-                <span className="btn-arrow">→</span>
-              </button>
-            )}
-          </div>
+          ) : (
+            <div className="result-ready-area">
+              <div className="ready-status">
+                已准备 {readyHumans}/{humanPlayers.length}
+                {seconds > 0 && <span> · {seconds} 秒后自动继续</span>}
+              </div>
+              {myReady ? (
+                <button type="button" className="secondary-btn big" disabled>
+                  {isHost && readyHumans >= humanPlayers.length ? '正在进入下一局…' : '已准备，等待其他玩家…'}
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  className="primary-btn big"
+                  onClick={() => onAction({ type: 'ready' })}
+                  disabled={busy}
+                >
+                  继续下一局
+                  <span className="btn-arrow">→</span>
+                </button>
+              )}
+            </div>
+          )}
         </div>
       </div>
     </div>

@@ -390,6 +390,197 @@ describe('directed rules: riichi, ankan, kita, chankan', () => {
   });
 });
 
+describe('directed rules: nagashi mangan (流局满贯)', () => {
+  const NOTEN_HANDS_4: Tile[][] = [
+    ['1m', '3m', '5m', '7m', '9m', '1p', '3p', '5p', '7p', '9p', 'E', 'S', 'W'],
+    ['2m', '4m', '6m', '8m', '2p', '4p', '6p', '8p', '2s', '4s', '6s', '8s', 'N'],
+    ['1m', '1s', '3s', '5s', '7s', '9s', 'E', 'E', 'S', 'S', 'P', 'F', 'C'],
+    ['9m', '9m', '1p', '1p', '9p', '9p', '1s', '1s', '9s', '9s', 'E', 'S', 'P'],
+  ];
+  const throwOrphans = (g: MahjongGame, seat: number, called = false): void => {
+    const tiles: Tile[] = ['E', '1m', '9m', '1p', '9p', '1s', '9s', 'S', 'W', 'N', 'P'];
+    g.round!.players[seat].discards = tiles.map((tile, i) => ({
+      tile,
+      tsumogiri: false,
+      riichi: false,
+      called: called && i === 2,
+    }));
+  };
+  const throwSimples = (g: MahjongGame, seat: number): void => {
+    g.round!.players[seat].discards = ['2m', '3m', '4p', '5s'].map((tile) => ({
+      tile,
+      tsumogiri: false,
+      riichi: false,
+      called: false,
+    }));
+  };
+
+  it('pays a non-dealer like a mangan tsumo, replaces noten payment, and keeps draw-style progression', () => {
+    const g = makeGame(R4, 71);
+    rig(g, NOTEN_HANDS_4, { liveWall: [] });
+    throwSimples(g, 0);
+    throwOrphans(g, 1);
+    throwSimples(g, 2);
+    throwSimples(g, 3);
+    g.honba = 1;
+    g.round!.honba = 1;
+    g.riichiSticks = 2;
+    g.players[0].points = 25000;
+    g.players[1].points = 25000;
+    g.players[2].points = 25000;
+    g.players[3].points = 25000;
+
+    (g as unknown as { exhaustiveDraw: () => void }).exhaustiveDraw();
+    const r = g.round!;
+    const res = r.result!;
+    expect(res.reason).toBe('nagashi');
+    expect(res.nagashiSeats).toEqual([1]);
+    expect(res.winners).toHaveLength(1);
+    const w = res.winners[0];
+    expect(w.seat).toBe(1);
+    expect(w.tsumo).toBe(true);
+    expect(w.winningTile).toBe('');
+    expect(w.score.yaku).toEqual([{ name: '流局满贯', han: 5 }]);
+    expect(w.score.limitLabel).toBe('满贯');
+    expect(w.score.han).toBe(5);
+    expect(w.score.basePayments).toEqual([
+      { from: 0, amount: 4000 },
+      { from: 2, amount: 2000 },
+      { from: 3, amount: 2000 },
+    ]);
+    expect(w.score.baseTotal).toBe(8000);
+    expect(w.score.honbaBonus).toBe(0);
+    expect(w.score.total).toBe(8000);
+    expect(w.score.pointsLabel).toBe('2000-4000');
+    // No noten penalty; only mangan tsumo payments.
+    expect(res.delta).toEqual([-4000, 8000, -2000, -2000]);
+    expect(g.players.map((p) => p.points)).toEqual([21000, 33000, 23000, 23000]);
+    // Draw-style progression: honba +1, dealer tenpai decides renchan, sticks stay on table.
+    expect(g.riichiSticks).toBe(2);
+    expect(res.sticksAwarded).toBeNull();
+    expect(g.dealer).toBe(1); // dealer was noten -> steps down
+    expect(g.handNumber).toBe(2);
+    expect(g.honba).toBe(2); // 1 before + 1; honba is not reset by nagashi
+    expect(res.next).toEqual({ roundWind: 0, handNumber: 2, honba: 2, dealer: 1, renchan: false });
+    expect(res.tenpaiSeats).toEqual([]);
+    expect(res.notenSeats).toEqual([0, 1, 2, 3]);
+    expect(res.revealed.find((x) => x.seat === 1)?.hand.length).toBe(13);
+  });
+
+  it('lets the dealer renchan on nagashi only because the dealer is tenpai', () => {
+    const g = makeGame(R4, 72);
+    const tenpaiDealer: Tile[] = ['2m', '3m', '4m', '3p', '4p', '5p', '6s', '7s', '8s', '2s', '3s', '2p', '2p'];
+    rig(
+      g,
+      [tenpaiDealer, NOTEN_HANDS_4[1], NOTEN_HANDS_4[2], NOTEN_HANDS_4[3]],
+      { liveWall: [] },
+    );
+    throwOrphans(g, 0);
+    throwSimples(g, 1);
+    throwSimples(g, 2);
+    throwSimples(g, 3);
+    g.honba = 0;
+    g.round!.honba = 0;
+    g.riichiSticks = 1;
+
+    (g as unknown as { exhaustiveDraw: () => void }).exhaustiveDraw();
+    const res = g.round!.result!;
+    expect(res.reason).toBe('nagashi');
+    expect(res.nagashiSeats).toEqual([0]);
+    const w = res.winners[0];
+    expect(w.score.basePayments).toEqual([
+      { from: 1, amount: 4000 },
+      { from: 2, amount: 4000 },
+      { from: 3, amount: 4000 },
+    ]);
+    expect(w.score.baseTotal).toBe(12000);
+    expect(w.score.pointsLabel).toBe('4000 all');
+    expect(res.delta).toEqual([12000, -4000, -4000, -4000]);
+    expect(g.riichiSticks).toBe(1);
+    expect(g.dealer).toBe(0);
+    expect(g.handNumber).toBe(1);
+    expect(g.honba).toBe(1);
+    expect(res.next).toEqual({ roundWind: 0, handNumber: 1, honba: 1, dealer: 0, renchan: true });
+  });
+
+  it('settles multiple nagashi mangan independently like separate mangan tsumo wins', () => {
+    const g = makeGame(R4, 73);
+    rig(g, NOTEN_HANDS_4, { liveWall: [] });
+    throwOrphans(g, 0);
+    throwOrphans(g, 1);
+    throwSimples(g, 2);
+    throwSimples(g, 3);
+    g.players[0].points = 25000;
+    g.players[1].points = 25000;
+    g.players[2].points = 25000;
+    g.players[3].points = 25000;
+
+    (g as unknown as { exhaustiveDraw: () => void }).exhaustiveDraw();
+    const res = g.round!.result!;
+    expect(res.reason).toBe('nagashi');
+    expect(res.nagashiSeats).toEqual([0, 1]);
+    expect(res.winners.map((w) => w.seat)).toEqual([0, 1]);
+    // Example: dealer (East) and South both achieve nagashi.
+    // East +12000-4000, South -4000+8000, West/North -4000-2000 each.
+    expect(res.delta).toEqual([8000, 4000, -6000, -6000]);
+    expect(g.players.map((p) => p.points)).toEqual([33000, 29000, 19000, 19000]);
+    expect(res.winners[0].score.total).toBe(12000);
+    expect(res.winners[1].score.total).toBe(8000);
+  });
+
+  it('disqualifies a player whose river tile was called by someone else', () => {
+    const g = makeGame(R4, 74);
+    const tenpaiDealer: Tile[] = ['2m', '3m', '4m', '3p', '4p', '5p', '6s', '7s', '8s', '2s', '3s', '2p', '2p'];
+    rig(
+      g,
+      [tenpaiDealer, NOTEN_HANDS_4[1], NOTEN_HANDS_4[2], NOTEN_HANDS_4[3]],
+      { liveWall: [] },
+    );
+    throwSimples(g, 0);
+    throwOrphans(g, 1, true); // one discard was called
+    throwSimples(g, 2);
+    throwSimples(g, 3);
+
+    (g as unknown as { exhaustiveDraw: () => void }).exhaustiveDraw();
+    const res = g.round!.result!;
+    expect(res.reason).toBe('draw');
+    expect(res.nagashiSeats).toBeUndefined();
+    expect(res.winners).toHaveLength(0);
+    expect(res.tenpaiSeats).toEqual([0]);
+    expect(res.delta).toEqual([3000, -1000, -1000, -1000]);
+  });
+
+  it('uses sanma tsumo-loss payments for nagashi mangan (non-dealer gets 6000)', () => {
+    const g = makeGame(R3, 75);
+    rig(
+      g,
+      [
+        ['1m', '3m', '5m', '7m', '9m', '1p', '3p', '5p', '7p', '9p', 'E', 'S', 'W'],
+        ['2p', '4p', '6p', '8p', '2s', '4s', '6s', '8s', '1s', '9s', 'E', 'S', 'N'],
+        ['4m', '4m', '6p', '6p', '8s', '8s', 'P', 'P', 'F', 'F', 'E', 'N', '9p'],
+      ],
+      { liveWall: [] },
+    );
+    throwSimples(g, 0);
+    throwOrphans(g, 1);
+    throwSimples(g, 2);
+    g.players[0].points = 35000;
+    g.players[1].points = 35000;
+    g.players[2].points = 35000;
+
+    (g as unknown as { exhaustiveDraw: () => void }).exhaustiveDraw();
+    const res = g.round!.result!;
+    expect(res.reason).toBe('nagashi');
+    expect(res.winners[0].score.basePayments).toEqual([
+      { from: 0, amount: 4000 },
+      { from: 2, amount: 2000 },
+    ]);
+    expect(res.winners[0].score.total).toBe(6000);
+    expect(res.delta).toEqual([-4000, 6000, -2000]);
+    expect(g.players.map((p) => p.points)).toEqual([31000, 41000, 33000]);
+  });
+});
+
 describe('directed rules: exhaustive draw and match end', () => {
   it('applies noten penalty, keeps dealer with tenpai, and increments honba', () => {
     const g = makeGame(R4, 51);
@@ -404,6 +595,8 @@ describe('directed rules: exhaustive draw and match end', () => {
       { drawn: '9m', liveWall: [] },
     );
     const r = g.round!;
+    // A prior simple discard keeps the dealer from qualifying for nagashi mangan.
+    r.players[0].discards.push({ tile: '2p', tsumogiri: false, riichi: false, called: false });
     const res = g.act(0, { type: 'discard', tile: '9m' });
     expect(res.ok).toBe(true);
     expect(r.phase).toBe('ended');

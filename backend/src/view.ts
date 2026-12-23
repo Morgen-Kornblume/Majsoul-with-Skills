@@ -95,6 +95,7 @@ export interface GameStateView {
   gameId: string;
   rules: GameRules;
   mySeat: number;
+  spectator: boolean;
   stage: GameStage;
   round: RoundView | null;
   actions: ActionsView;
@@ -107,6 +108,7 @@ export interface GameStateView {
 export interface ViewOptions {
   connected?: boolean[];
   gameId?: string;
+  spectator?: boolean;
 }
 
 function emptyActionsView(): ActionsView {
@@ -164,7 +166,9 @@ export function serializeGame(game: MahjongGame, mySeat: number, opts: ViewOptio
   const r = game.round;
   const stage = getGameStage(game);
   const ended = !r || r.phase === 'ended';
-  const actionsRaw = !ended && r ? game.getActions(mySeat) : null;
+  const spectator = Boolean(opts.spectator);
+  const viewSeat = spectator ? 0 : mySeat;
+  const actionsRaw = !ended && r && !spectator ? game.getActions(viewSeat) : null;
   const actions = actionsRaw ? toActionsView(actionsRaw) : emptyActionsView();
   const n = game.playerCount;
 
@@ -189,7 +193,7 @@ export function serializeGame(game: MahjongGame, mySeat: number, opts: ViewOptio
         hand = sortTiles(rev.hand);
         waits = [...rev.waits];
         tenpai = rev.tenpai;
-      } else if (p.seat === mySeat) {
+      } else if (!spectator && p.seat === viewSeat) {
         const hasDrawn = r.turn === p.seat && r.phase === 'discard' && r.drawn != null ? r.drawn : null;
         if (hasDrawn) {
           hand = sortTiles(removeFirst(p.concealed, hasDrawn.tile));
@@ -270,7 +274,8 @@ export function serializeGame(game: MahjongGame, mySeat: number, opts: ViewOptio
   return {
     gameId: opts.gameId ?? 'game',
     rules: { ...game.rules },
-    mySeat,
+    mySeat: viewSeat,
+    spectator,
     stage,
     round: roundView,
     actions,

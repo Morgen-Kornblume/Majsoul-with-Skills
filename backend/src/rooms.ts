@@ -1,9 +1,13 @@
-import type { Server as HttpServer } from 'node:http';
 import type { Server as IOServer, Socket } from 'socket.io';
+import type { AuthService, AuthUser, RequestMeta } from './auth';
+import { HttpError, hashSecret, verifySecret } from './auth';
+import type { HistoryService, MatchRecordDraft, MatchSeatOwner } from './history';
+import { appendReplayEvent, createMatchDraft } from './history';
 import type { GameRules, MatchLength, PlayerCount, Tile } from './types';
-import { MahjongGame, type GameAction, type RoundResultView, type FinalResultView } from './game';
+import { MahjongGame, type FinalResultView, type GameAction, type RoundResultView, type RoundState } from './game';
 import { chooseBotAction } from './bot';
 import { serializeGame, type GameStateView } from './view';
+import { isOrphan, kindOf, roundLabel } from './tiles';
 
 export interface ServerConfig {
   port: number;
@@ -15,6 +19,9 @@ export interface ServerConfig {
   reconnectGraceMs: number;
   roomIdleCleanupMs: number;
   sweepIntervalMs: number;
+  adminUsername: string;
+  adminPassword: string;
+  sessionDays: number;
 }
 
 export const DEFAULT_CONFIG: ServerConfig = {
@@ -27,16 +34,28 @@ export const DEFAULT_CONFIG: ServerConfig = {
   reconnectGraceMs: 25000,
   roomIdleCleanupMs: 30 * 60 * 1000,
   sweepIntervalMs: 60 * 1000,
+  adminUsername: 'admin',
+  adminPassword: 'admin12345',
+  sessionDays: 30,
 };
 
 export type RoomPhase = 'waiting' | 'playing' | 'finished';
 
 interface RoomPlayer {
-  playerId: string | null;
+  userId: number | null;
+  username: string | null;
   name: string;
   isBot: boolean;
   connected: boolean;
   socketId: string | null;
+}
+
+interface Spectator {
+  userId: number;
+  username: string;
+  name: string;
+  socketId: string | null;
+  connected: boolean;
 }
 
 interface Room {
@@ -44,8 +63,12 @@ interface Room {
   rules: GameRules;
   hostSeat: number;
   players: (RoomPlayer | null)[];
+  spectators: Map<number, Spectator>;
+  allowSpectators: boolean;
+  passwordHash: string | null;
   phase: RoomPhase;
   game: MahjongGame | null;
+  replay: MatchRecordDraft | null;
   createdAt: number;
   lastActivity: number;
   version: number;
@@ -54,6 +77,13 @@ interface Room {
   advanceTimer: NodeJS.Timeout | null;
   advanceAt: number | null;
   disconnectTimers: Map<number, NodeJS.Timeout>;
+  spectatorDisconnectTimers: Map<number, NodeJS.Timeout>;
+}
+
+interface Membership {
+  roomId: string;
+  role: 'player' | 'spectator';
+  seat?: number;
 }
 
 export interface RoomPlayerView {
@@ -64,12 +94,21 @@ export interface RoomPlayerView {
   isHost: boolean;
 }
 
+export interface SpectatorView {
+  name: string;
+  connected: boolean;
+}
+
 export interface RoomView {
   id: string;
   rules: GameRules;
   hostSeat: number;
   phase: RoomPhase;
   players: (RoomPlayerView | null)[];
+  spectators: SpectatorView[];
+  spectatorCount: number;
+  allowSpectators: boolean;
+  hasPassword: boolean;
   createdAt: number;
   mySeat: number;
 }
@@ -82,6 +121,11 @@ export interface LobbyRoomSummary {
   bots: number;
   total: number;
   emptySeats: number;
+  phase: 'waiting' | 'playing';
+  allowSpectators: boolean;
+  hasPassword: boolean;
+  joinable: boolean;
+  spectatorCount: number;
   createdAt: number;
 }
 
@@ -89,6 +133,11 @@ export interface GamePush extends GameStateView {
   roomId: string;
   advanceAt: number | null;
   version: number;
+}
+
+export interface RoomServices {
+  auth: AuthService;
+  history: HistoryService;
 }
 
 type Ack = (res: { ok: boolean; error?: string; [key: string]: unknown }) => void;
@@ -100,16 +149,36 @@ function hasOwn(obj: object, key: number | string): boolean {
   return Object.prototype.hasOwnProperty.call(obj, key);
 }
 
+function diffLogs(before: string[], after: string[]): string[] {
+  if (after.length === 0) return [];
+  if (before.length === 0) return [...after];
+  let i = 0;
+  while (i < before.length && i < after.length && before[i] === after[i]) i++;
+  return after.slice(i);
+}
+
+function normalizePasswordInput(raw: unknown, requiredMin = 4): string | null {
+  if (raw == null) return null;
+  if (typeof raw !== 'string') throw new HttpError(400, '房间密码格式无效');
+  if (raw.length === 0) return null;
+  if (raw.length < requiredMin || raw.length > 32) throw new HttpError(400, `房间密码需为 ${requiredMin}–32 位`);
+  return raw;
+}
+
 export class RoomManager {
   private io: IOServer;
   private config: ServerConfig;
+  private auth: AuthService;
+  private history: HistoryService;
   private rooms = new Map<string, Room>();
-  private playerRooms = new Map<string, { roomId: string; seat: number }>();
+  private memberships = new Map<number, Membership>();
   private sweepTimer: NodeJS.Timeout | null = null;
 
-  constructor(io: IOServer, config: ServerConfig) {
+  constructor(io: IOServer, config: ServerConfig, services: RoomServices) {
     this.io = io;
     this.config = config;
+    this.auth = services.auth;
+    this.history = services.history;
     this.io.on('connection', (socket) => this.handleConnection(socket));
     if (config.sweepIntervalMs > 0) {
       this.sweepTimer = setInterval(() => this.sweep(), config.sweepIntervalMs);
@@ -130,47 +199,107 @@ export class RoomManager {
   }
 
   // ------------------------------------------------------------------
+  // Identity / logging helpers
+  // ------------------------------------------------------------------
+
+  private userOf(socket: Socket): AuthUser {
+    const user = socket.data.user as AuthUser | undefined;
+    if (!user) throw new HttpError(401, '未登录');
+    return user;
+  }
+
+  private metaOf(socket: Socket): RequestMeta {
+    const ua = socket.handshake.headers['user-agent'];
+    return {
+      ip: socket.handshake.address?.slice(0, 64),
+      userAgent: typeof ua === 'string' ? ua.slice(0, 255) : undefined,
+    };
+  }
+
+  private logUser(socket: Socket, action: string, detail?: unknown): void {
+    const user = socket.data.user as AuthUser | undefined;
+    if (!user) return;
+    void this.auth.logBehavior({ userId: user.id, username: user.username, action, detail, ...this.metaOf(socket) });
+  }
+
+  private ensureFree(socket: Socket): AuthUser {
+    const user = this.userOf(socket);
+    if (this.memberships.has(user.id) || socket.data.roomId) {
+      throw new HttpError(409, '你已在一个房间中，请先离开');
+    }
+    return user;
+  }
+
+  private bindMembership(socket: Socket, room: Room, membership: Membership): void {
+    const user = this.userOf(socket);
+    this.memberships.set(user.id, membership);
+    socket.data.roomId = room.id;
+    socket.data.role = membership.role;
+    socket.data.seat = membership.seat;
+    socket.join(this.channel(room.id));
+  }
+
+  private clearSocketRoom(socket: Socket): void {
+    socket.leave(this.channel(String(socket.data.roomId ?? '')));
+    socket.data.roomId = undefined;
+    socket.data.role = undefined;
+    socket.data.seat = undefined;
+  }
+
+  // ------------------------------------------------------------------
   // Socket lifecycle
   // ------------------------------------------------------------------
 
   private handleConnection(socket: Socket): void {
-    const auth = (socket.handshake.auth ?? {}) as Record<string, unknown>;
-    let playerId = typeof auth.playerId === 'string' && auth.playerId.length >= 6 ? auth.playerId.slice(0, 64) : '';
-    if (!playerId) playerId = `anon-${socket.id}`;
-    socket.data.playerId = playerId;
-
+    const user = socket.data.user as AuthUser | undefined;
+    if (!user) {
+      socket.disconnect(true);
+      return;
+    }
     this.attachHandlers(socket);
 
-    // Resume an existing seat if the player reloaded / reconnected.
-    const membership = this.playerRooms.get(playerId);
+    const membership = this.memberships.get(user.id);
     if (membership) {
       const room = this.rooms.get(membership.roomId);
-      const rp = room?.players[membership.seat];
-      if (room && rp && rp.playerId === playerId) {
-        const dt = room.disconnectTimers.get(membership.seat);
-        if (dt) clearTimeout(dt);
-        room.disconnectTimers.delete(membership.seat);
-        rp.connected = true;
-        rp.socketId = socket.id;
-        socket.data.roomId = room.id;
-        socket.data.seat = membership.seat;
-        socket.join(this.channel(room.id));
-        socket.emit('room:state', this.roomView(room, membership.seat));
-        if (room.game) {
-          const game = room.game;
-          const r = game.round;
-          if (r && r.phase === 'ended' && !game.finalResult) {
-            if (room.advanceAt == null) room.advanceAt = Date.now() + this.config.resultDelayMs;
-            this.scheduleAdvance(room, Math.max(0, room.advanceAt - Date.now()));
+      if (room) {
+        if (membership.role === 'player' && membership.seat != null) {
+          const rp = room.players[membership.seat];
+          if (rp && rp.userId === user.id) {
+            const dt = room.disconnectTimers.get(membership.seat);
+            if (dt) clearTimeout(dt);
+            room.disconnectTimers.delete(membership.seat);
+            rp.connected = true;
+            rp.socketId = socket.id;
+            socket.data.roomId = room.id;
+            socket.data.role = 'player';
+            socket.data.seat = membership.seat;
+            socket.join(this.channel(room.id));
+            this.emitRoomState(room);
+            this.emitGameStates(room);
+            this.broadcastLobby();
+            socket.emit('lobby:rooms', this.lobbyList());
+            return;
           }
-          this.emitGameStates(room);
-          this.emitRoomState(room);
+        } else if (membership.role === 'spectator') {
+          const sp = room.spectators.get(user.id);
+          if (sp) {
+            const dt = room.spectatorDisconnectTimers.get(user.id);
+            if (dt) clearTimeout(dt);
+            room.spectatorDisconnectTimers.delete(user.id);
+            sp.connected = true;
+            sp.socketId = socket.id;
+            socket.data.roomId = room.id;
+            socket.data.role = 'spectator';
+            socket.data.seat = undefined;
+            socket.join(this.channel(room.id));
+            this.emitRoomState(room);
+            this.emitGameStates(room);
+            socket.emit('lobby:rooms', this.lobbyList());
+            return;
+          }
         }
-        this.broadcastLobby();
-        socket.emit('lobby:rooms', this.lobbyList());
-        return;
       }
-      this.playerRooms.delete(playerId);
+      this.memberships.delete(user.id);
     }
 
     socket.emit('lobby:rooms', this.lobbyList());
@@ -184,7 +313,7 @@ export class RoomManager {
     });
 
     socket.on('room:create', (payload: unknown, ack?: Ack) => {
-      this.safeAck(ack, () => this.createRoom(socket, payload));
+      this.safeAck(ack, () => this.createRoom(socket, payload, false));
     });
 
     socket.on('room:join', (payload: unknown, ack?: Ack) => {
@@ -192,7 +321,15 @@ export class RoomManager {
     });
 
     socket.on('room:quickStart', (payload: unknown, ack?: Ack) => {
-      this.safeAck(ack, () => this.quickStart(socket, payload));
+      this.safeAck(ack, () => this.createRoom(socket, payload, true));
+    });
+
+    socket.on('room:quickJoin', (payload: unknown, ack?: Ack) => {
+      this.safeAck(ack, () => this.quickJoin(socket, payload));
+    });
+
+    socket.on('room:spectate', (payload: unknown, ack?: Ack) => {
+      this.safeAck(ack, () => this.spectateRoom(socket, payload));
     });
 
     socket.on('room:addBot', (payload: unknown, ack?: Ack) => {
@@ -211,6 +348,10 @@ export class RoomManager {
       this.safeAck(ack, () => this.rematch(socket, payload));
     });
 
+    socket.on('room:updateSettings', (payload: unknown, ack?: Ack) => {
+      this.safeAck(ack, () => this.updateSettings(socket, payload));
+    });
+
     socket.on('room:leave', (payload: unknown, ack?: Ack) => {
       this.safeAck(ack, () => this.leaveRoom(socket, payload));
     });
@@ -226,17 +367,18 @@ export class RoomManager {
     try {
       const res = fn();
       ack?.(res);
-      if (!res.ok) {
-        // Ack is the primary error channel; emit too for clients that don't pass one.
-      }
     } catch (err) {
       const message = err instanceof Error ? err.message : '服务器内部错误';
+      if (!(err instanceof HttpError)) {
+        // eslint-disable-next-line no-console
+        console.error('[room-handler] unexpected error:', err);
+      }
       ack?.({ ok: false, error: message });
     }
   }
 
   // ------------------------------------------------------------------
-  // Room creation / lobby
+  // Room creation / lobby / joining
   // ------------------------------------------------------------------
 
   private newRoomId(): string {
@@ -248,35 +390,33 @@ export class RoomManager {
     return `R${Date.now().toString(36).toUpperCase().slice(-5)}`;
   }
 
-  private sanitizeName(raw: unknown): string {
-    if (typeof raw !== 'string') return '雀士';
-    const cleaned = raw.replace(/[\u0000-\u001f<>]/g, '').trim().slice(0, 12);
-    return cleaned || '雀士';
-  }
-
   private parseRules(payload: Record<string, unknown>): GameRules {
     const pc = Number(payload.playerCount);
-    if (pc !== 3 && pc !== 4) throw new Error('人数只能是 3 人或 4 人');
+    if (pc !== 3 && pc !== 4) throw new HttpError(400, '人数只能是 3 人或 4 人');
     const len = payload.length;
-    if (len !== 'east' && len !== 'south') throw new Error('场次只能是东风战或半庄战');
+    if (len !== 'east' && len !== 'south') throw new HttpError(400, '场次只能是东风战或半庄战');
     return { playerCount: pc as PlayerCount, length: len as MatchLength };
   }
 
-  private makeRoom(socket: Socket, payload: unknown): Room {
-    if (socket.data.roomId) throw new Error('你已在一个房间中，请先离开');
-    if (!payload || typeof payload !== 'object') throw new Error('请求参数无效');
+  private makeRoom(socket: Socket, payload: unknown, quickStart: boolean): Room {
+    const user = this.ensureFree(socket);
+    if (!payload || typeof payload !== 'object') throw new HttpError(400, '请求参数无效');
     const p = payload as Record<string, unknown>;
     const rules = this.parseRules(p);
-    const name = this.sanitizeName(p.name);
-    const playerId = socket.data.playerId as string;
+    const password = normalizePasswordInput(p.password);
+    const allowSpectators = p.allowSpectators !== false;
     const id = this.newRoomId();
     const room: Room = {
       id,
       rules,
       hostSeat: 0,
       players: new Array<RoomPlayer | null>(rules.playerCount).fill(null),
+      spectators: new Map(),
+      allowSpectators,
+      passwordHash: password ? hashSecret(password) : null,
       phase: 'waiting',
       game: null,
+      replay: null,
       createdAt: Date.now(),
       lastActivity: Date.now(),
       version: 0,
@@ -285,25 +425,71 @@ export class RoomManager {
       advanceTimer: null,
       advanceAt: null,
       disconnectTimers: new Map(),
-      };
+      spectatorDisconnectTimers: new Map(),
+    };
     room.players[0] = {
-      playerId,
-      name,
+      userId: user.id,
+      username: user.username,
+      name: user.nickname,
       isBot: false,
       connected: true,
       socketId: socket.id,
     };
     room.hostSeat = 0;
     this.rooms.set(id, room);
-    this.playerRooms.set(playerId, { roomId: id, seat: 0 });
-    socket.data.roomId = id;
-    socket.data.seat = 0;
-    socket.join(this.channel(id));
+    this.bindMembership(socket, room, { roomId: id, role: 'player', seat: 0 });
+    this.logUser(socket, quickStart ? 'room_quick_start' : 'room_create', {
+      roomId: id,
+      rules,
+      hasPassword: Boolean(room.passwordHash),
+      allowSpectators,
+    });
+    this.emitRoomState(room);
+    this.emitGameStates(room);
+    this.broadcastLobby();
     return room;
   }
 
-  private createRoom(socket: Socket, payload: unknown) {
-    const room = this.makeRoom(socket, payload);
+  private createRoom(socket: Socket, payload: unknown, quickStart: boolean) {
+    const room = this.makeRoom(socket, payload, quickStart);
+    if (quickStart) {
+      this.fillWithBots(room);
+      this.startGameInternal(room);
+      this.logUser(socket, 'room_start', { roomId: room.id, autoFilled: true });
+    }
+    return { ok: true, roomId: room.id };
+  }
+
+  private joinRoomCore(socket: Socket, room: Room, password: unknown): { ok: true; roomId: string } {
+    const user = this.userOf(socket);
+    if (room.game) {
+      this.logUser(socket, 'room_join_failed', { roomId: room.id, reason: 'already_started' });
+      throw new HttpError(409, '对局已经开始，无法作为玩家加入');
+    }
+    if (room.passwordHash) {
+      const pw = typeof password === 'string' ? password : '';
+      if (!verifySecret(pw, room.passwordHash)) {
+        this.logUser(socket, 'room_join_failed', { roomId: room.id, reason: 'bad_password' });
+        throw new HttpError(403, '房间密码错误');
+      }
+    }
+    const seat = room.players.findIndex((x) => x === null);
+    if (seat < 0) {
+      this.logUser(socket, 'room_join_failed', { roomId: room.id, reason: 'full' });
+      throw new HttpError(409, '房间已满');
+    }
+    room.players[seat] = {
+      userId: user.id,
+      username: user.username,
+      name: user.nickname,
+      isBot: false,
+      connected: true,
+      socketId: socket.id,
+    };
+    if (room.hostSeat < 0) room.hostSeat = seat;
+    this.bindMembership(socket, room, { roomId: room.id, role: 'player', seat });
+    room.lastActivity = Date.now();
+    this.logUser(socket, 'room_join', { roomId: room.id, seat });
     this.emitRoomState(room);
     this.emitGameStates(room);
     this.broadcastLobby();
@@ -311,34 +497,88 @@ export class RoomManager {
   }
 
   private joinRoom(socket: Socket, payload: unknown) {
-    if (socket.data.roomId) throw new Error('你已在一个房间中，请先离开');
-    if (!payload || typeof payload !== 'object') throw new Error('请求参数无效');
+    this.ensureFree(socket);
+    if (!payload || typeof payload !== 'object') throw new HttpError(400, '请求参数无效');
     const p = payload as Record<string, unknown>;
     const roomId = String(p.roomId ?? '').trim().toUpperCase();
     const room = this.rooms.get(roomId);
-    if (!room) throw new Error('房间不存在');
-    if (room.game) throw new Error('对局已经开始，无法加入');
-    const seat = room.players.findIndex((x) => x === null);
-    if (seat < 0) throw new Error('房间已满');
-    const name = this.sanitizeName(p.name);
-    const playerId = socket.data.playerId as string;
-    room.players[seat] = {
-      playerId,
-      name,
-      isBot: false,
-      connected: true,
+    if (!room) {
+      this.logUser(socket, 'room_join_failed', { roomId, reason: 'not_found' });
+      throw new HttpError(404, '房间不存在');
+    }
+    return this.joinRoomCore(socket, room, p.password);
+  }
+
+  private quickJoin(socket: Socket, payload: unknown) {
+    const user = this.ensureFree(socket);
+    const p = (payload && typeof payload === 'object' ? payload : {}) as Record<string, unknown>;
+    const filterPlayers = p.playerCount === 3 || p.playerCount === 4 ? Number(p.playerCount) : null;
+    const filterLength = p.length === 'east' || p.length === 'south' ? String(p.length) : null;
+    const candidates = [...this.rooms.values()].filter((room) => {
+      if (room.phase !== 'waiting' || room.game) return false;
+      if (room.passwordHash) return false;
+      if (room.players.every((x) => x !== null)) return false;
+      if (filterPlayers != null && room.rules.playerCount !== filterPlayers) return false;
+      if (filterLength != null && room.rules.length !== filterLength) return false;
+      return true;
+    });
+    candidates.sort((a, b) => {
+      const oa = a.players.filter(Boolean).length;
+      const ob = b.players.filter(Boolean).length;
+      if (oa !== ob) return ob - oa;
+      return a.createdAt - b.createdAt;
+    });
+    const room = candidates[0];
+    if (!room) {
+      this.logUser(socket, 'room_quick_join_failed', {
+        userId: user.id,
+        playerCount: filterPlayers,
+        length: filterLength,
+      });
+      throw new HttpError(404, '没有可一键加入的等待中房间（带密码或已满的房间不会自动加入）');
+    }
+    const res = this.joinRoomCore(socket, room, undefined);
+    this.logUser(socket, 'room_quick_join', { roomId: room.id, seat: this.memberships.get(user.id)?.seat });
+    return res;
+  }
+
+  private spectateRoom(socket: Socket, payload: unknown) {
+    const user = this.ensureFree(socket);
+    if (!payload || typeof payload !== 'object') throw new HttpError(400, '请求参数无效');
+    const p = payload as Record<string, unknown>;
+    const roomId = String(p.roomId ?? '').trim().toUpperCase();
+    const room = this.rooms.get(roomId);
+    if (!room) {
+      this.logUser(socket, 'spectator_join_failed', { roomId, reason: 'not_found' });
+      throw new HttpError(404, '房间不存在');
+    }
+    if (!room.allowSpectators) {
+      this.logUser(socket, 'spectator_join_failed', { roomId, reason: 'disabled' });
+      throw new HttpError(403, '该房间未开启观战');
+    }
+    if (room.passwordHash) {
+      const pw = typeof p.password === 'string' ? p.password : '';
+      if (!verifySecret(pw, room.passwordHash)) {
+        this.logUser(socket, 'spectator_join_failed', { roomId, reason: 'bad_password' });
+        throw new HttpError(403, '房间密码错误');
+      }
+    }
+    const sp: Spectator = {
+      userId: user.id,
+      username: user.username,
+      name: user.nickname,
       socketId: socket.id,
+      connected: true,
     };
-    if (room.hostSeat < 0) room.hostSeat = seat;
-    this.playerRooms.set(playerId, { roomId, seat });
-    socket.data.roomId = roomId;
-    socket.data.seat = seat;
-    socket.join(this.channel(roomId));
+    room.spectators.set(user.id, sp);
+    this.bindMembership(socket, room, { roomId: room.id, role: 'spectator' });
+    socket.data.seat = undefined;
     room.lastActivity = Date.now();
+    this.logUser(socket, 'spectator_join', { roomId: room.id });
     this.emitRoomState(room);
     this.emitGameStates(room);
     this.broadcastLobby();
-    return { ok: true, roomId };
+    return { ok: true, roomId: room.id };
   }
 
   private createBotPlayer(room: Room, seat: number): RoomPlayer {
@@ -352,7 +592,8 @@ export class RoomManager {
       suffix++;
     }
     const bot: RoomPlayer = {
-      playerId: null,
+      userId: null,
+      username: null,
       name,
       isBot: true,
       connected: true,
@@ -368,112 +609,223 @@ export class RoomManager {
     }
   }
 
-  private quickStart(socket: Socket, payload: unknown) {
-    if (socket.data.roomId) throw new Error('你已在一个房间中，请先离开');
-    const room = this.makeRoom(socket, payload);
-    this.fillWithBots(room);
-    this.startGameInternal(room);
-    return { ok: true, roomId: room.id };
-  }
+  // ------------------------------------------------------------------
+  // Host operations
+  // ------------------------------------------------------------------
 
-  private requireHost(socket: Socket, payload: unknown): { room: Room; rp: RoomPlayer } {
-    if (!payload || typeof payload !== 'object') throw new Error('请求参数无效');
+  private requireHost(socket: Socket, payload: unknown): { room: Room; rp: RoomPlayer; user: AuthUser; seat: number } {
+    const user = this.userOf(socket);
+    if (!payload || typeof payload !== 'object') throw new HttpError(400, '请求参数无效');
     const roomId = String((payload as Record<string, unknown>).roomId ?? socket.data.roomId ?? '').toUpperCase();
     const room = this.rooms.get(roomId);
-    if (!room) throw new Error('房间不存在');
+    if (!room) throw new HttpError(404, '房间不存在');
+    if (socket.data.role !== 'player') throw new HttpError(403, '观战者不能执行此操作');
     const seat = socket.data.seat as number | undefined;
-    if (socket.data.roomId !== room.id || seat == null) throw new Error('你不在该房间中');
+    if (socket.data.roomId !== room.id || seat == null) throw new HttpError(403, '你不在该房间中');
     const rp = room.players[seat];
-    if (!rp || rp.socketId !== socket.id) throw new Error('座位信息已失效');
-    if (room.hostSeat !== seat) throw new Error('只有房主可以执行此操作');
-    return { room, rp };
+    if (!rp || rp.socketId !== socket.id || rp.userId !== user.id) throw new HttpError(409, '座位信息已失效');
+    if (room.hostSeat !== seat) throw new HttpError(403, '只有房主可以执行此操作');
+    return { room, rp, user, seat };
   }
 
   private addBot(socket: Socket, payload: unknown) {
     const { room } = this.requireHost(socket, payload);
-    if (room.game) throw new Error('对局已经开始');
+    if (room.game) throw new HttpError(409, '对局已经开始');
     const seat = room.players.findIndex((x) => x === null);
-    if (seat < 0) throw new Error('房间已满');
+    if (seat < 0) throw new HttpError(409, '房间已满');
     this.createBotPlayer(room, seat);
     room.lastActivity = Date.now();
+    this.logUser(socket, 'room_add_bot', { roomId: room.id, seat });
     this.emitRoomState(room);
+    this.broadcastLobby();
     return { ok: true, seat };
   }
 
   private removeBot(socket: Socket, payload: unknown) {
     const { room } = this.requireHost(socket, payload);
-    if (room.game) throw new Error('对局已经开始');
+    if (room.game) throw new HttpError(409, '对局已经开始');
     const seat = Number((payload as Record<string, unknown>).seat);
     const rp = Number.isInteger(seat) ? room.players[seat] : null;
-    if (!rp || !rp.isBot) throw new Error('该座位没有电脑玩家');
+    if (!rp || !rp.isBot) throw new HttpError(400, '该座位没有电脑玩家');
     room.players[seat] = null;
     room.lastActivity = Date.now();
+    this.logUser(socket, 'room_remove_bot', { roomId: room.id, seat });
     this.emitRoomState(room);
+    this.broadcastLobby();
     return { ok: true };
   }
 
   private startGame(socket: Socket, payload: unknown) {
     const { room } = this.requireHost(socket, payload);
-    if (room.game) throw new Error('对局已经开始');
-    if (room.phase !== 'waiting') throw new Error('当前无法开始对局');
+    if (room.game) throw new HttpError(409, '对局已经开始');
+    if (room.phase !== 'waiting') throw new HttpError(409, '当前无法开始对局');
     this.fillWithBots(room);
     this.startGameInternal(room);
+    this.logUser(socket, 'room_start', { roomId: room.id });
     return { ok: true, roomId: room.id };
+  }
+
+  private makeOwners(room: Room): MatchSeatOwner[] {
+    return room.players.map((p, seat) => ({
+      seat,
+      userId: p?.userId ?? null,
+      username: p?.username ?? null,
+      name: p?.name ?? `座位${seat + 1}`,
+      isBot: p?.isBot ?? true,
+    }));
   }
 
   private startGameInternal(room: Room): void {
     const seats = room.players;
-    if (seats.some((p) => p === null)) throw new Error('座位未满');
+    if (seats.some((p) => p === null)) throw new HttpError(409, '座位未满');
     const players = seats.map((p) => ({ name: p!.name, isBot: p!.isBot }));
-    room.game = new MahjongGame(room.rules, players);
-    room.game.startMatch();
+    const game = new MahjongGame(room.rules, players);
+    room.game = game;
     room.phase = 'playing';
+    const owners = this.makeOwners(room);
+    room.replay = createMatchDraft(room.id, room.rules, owners, new Date());
+    appendReplayEvent(room.replay, {
+      roundWind: null,
+      handNumber: null,
+      honba: null,
+      type: 'matchStart',
+      seat: null,
+      summary: `对局开始 · ${room.rules.playerCount === 4 ? '四人' : '三人'}${room.rules.length === 'east' ? '东风战' : '半庄战'}`,
+      payload: { rules: room.rules, players: owners.map((o) => ({ seat: o.seat, name: o.name, isBot: o.isBot })) },
+    });
+    game.startMatch();
     this.afterTransition(room);
   }
 
   private rematch(socket: Socket, payload: unknown) {
-    const { room } = this.requireHost(socket, payload);
+    const { room, user } = this.requireHost(socket, payload);
     const game = room.game;
-    if (!game || !game.finalResult) throw new Error('对局尚未结束');
+    if (!game || !game.finalResult) throw new HttpError(409, '对局尚未结束');
+    const owners = this.makeOwners(room);
+    room.replay = createMatchDraft(room.id, room.rules, owners, new Date());
+    appendReplayEvent(room.replay, {
+      roundWind: null,
+      handNumber: null,
+      honba: null,
+      type: 'matchStart',
+      seat: null,
+      summary: `再来一局 · ${room.rules.playerCount === 4 ? '四人' : '三人'}${room.rules.length === 'east' ? '东风战' : '半庄战'}`,
+      payload: { rules: room.rules, rematch: true, players: owners.map((o) => ({ seat: o.seat, name: o.name, isBot: o.isBot })) },
+    });
     game.resetMatch();
     room.phase = 'playing';
+    room.lastActivity = Date.now();
+    this.logUser(socket, 'room_rematch', { roomId: room.id });
+    void user;
     this.afterTransition(room);
     return { ok: true };
   }
 
+  private updateSettings(socket: Socket, payload: unknown) {
+    const { room } = this.requireHost(socket, payload);
+    if (room.game) throw new HttpError(409, '对局开始后不能修改房间设置');
+    const p = payload as Record<string, unknown>;
+    let allowChanged: boolean | null = null;
+    let passwordChanged = false;
+    let nextAllow = room.allowSpectators;
+    if (typeof p.allowSpectators === 'boolean') {
+      nextAllow = p.allowSpectators;
+      allowChanged = nextAllow !== room.allowSpectators;
+    }
+    let nextPasswordHash = room.passwordHash;
+    if (Object.prototype.hasOwnProperty.call(p, 'password')) {
+      const pw = normalizePasswordInput(p.password);
+      nextPasswordHash = pw ? hashSecret(pw) : null;
+      passwordChanged = true;
+    }
+    room.allowSpectators = nextAllow;
+    room.passwordHash = nextPasswordHash;
+    room.lastActivity = Date.now();
+    this.logUser(socket, 'room_settings_updated', {
+      roomId: room.id,
+      allowSpectators: room.allowSpectators,
+      allowChanged,
+      passwordChanged,
+      hasPassword: Boolean(room.passwordHash),
+    });
+    if (!room.allowSpectators && room.spectators.size > 0) {
+      this.kickAllSpectators(room, '房主已关闭观战');
+    }
+    this.emitRoomState(room);
+    this.emitGameStates(room);
+    this.broadcastLobby();
+    return { ok: true };
+  }
+
   // ------------------------------------------------------------------
-  // Leaving / disconnecting
+  // Leaving / disconnect / spectators
   // ------------------------------------------------------------------
 
   private leaveRoom(socket: Socket, _payload: unknown) {
-    const roomId = socket.data.roomId as string | undefined;
-    const seat = socket.data.seat as number | undefined;
-    if (!roomId || seat == null) return { ok: true };
-    const room = this.rooms.get(roomId);
-    if (!room) {
-      socket.data.roomId = undefined;
-      socket.data.seat = undefined;
+    const user = this.userOf(socket);
+    const membership = this.memberships.get(user.id);
+    if (!membership || socket.data.roomId !== membership.roomId) {
+      this.clearSocketRoom(socket);
       return { ok: true };
     }
-    this.removeHumanSeat(room, seat, socket.id);
+    const room = this.rooms.get(membership.roomId);
+    if (!room) {
+      this.memberships.delete(user.id);
+      this.clearSocketRoom(socket);
+      return { ok: true };
+    }
+    if (membership.role === 'spectator') {
+      this.logUser(socket, 'spectator_leave', { roomId: room.id });
+      this.removeSpectator(room, user.id, 'leave', false);
+      return { ok: true };
+    }
+    this.logUser(socket, 'room_leave', { roomId: room.id, seat: membership.seat });
+    this.removeHumanSeat(room, membership.seat!, socket.id);
     return { ok: true };
   }
 
   private onDisconnect(socket: Socket): void {
-    const roomId = socket.data.roomId as string | undefined;
-    const seat = socket.data.seat as number | undefined;
-    if (!roomId || seat == null) return;
-    const room = this.rooms.get(roomId);
-    if (!room) return;
+    const user = socket.data.user as AuthUser | undefined;
+    if (!user) return;
+    const membership = this.memberships.get(user.id);
+    if (!membership) return;
+    const room = this.rooms.get(membership.roomId);
+    if (!room) {
+      this.memberships.delete(user.id);
+      return;
+    }
+
+    if (membership.role === 'spectator') {
+      const sp = room.spectators.get(user.id);
+      if (!sp || sp.socketId !== socket.id) return;
+      sp.socketId = null;
+      sp.connected = false;
+      room.lastActivity = Date.now();
+      this.emitRoomState(room);
+      this.emitGameStates(room);
+      const existing = room.spectatorDisconnectTimers.get(user.id);
+      if (existing) clearTimeout(existing);
+      const timer = setTimeout(() => {
+        room.spectatorDisconnectTimers.delete(user.id);
+        const cur = room.spectators.get(user.id);
+        if (cur && !cur.connected && cur.socketId === null && this.rooms.has(room.id)) {
+          this.removeSpectator(room, user.id, 'timeout', false);
+        }
+      }, this.config.reconnectGraceMs);
+      timer.unref?.();
+      room.spectatorDisconnectTimers.set(user.id, timer);
+      return;
+    }
+
+    const seat = membership.seat;
+    if (seat == null) return;
     const rp = room.players[seat];
     if (!rp || rp.isBot || rp.socketId !== socket.id) return;
-
     rp.socketId = null;
     rp.connected = false;
     room.lastActivity = Date.now();
 
     if (!room.game) {
-      // In the waiting lobby, free the seat immediately.
       this.removeHumanSeat(room, seat, null, true);
       return;
     }
@@ -495,12 +847,72 @@ export class RoomManager {
     room.disconnectTimers.set(seat, timer);
   }
 
+  private removeSpectator(
+    room: Room,
+    userId: number,
+    reason: 'leave' | 'timeout' | 'disabled' | 'closed',
+    notifySocket: boolean,
+    skipEmit = false,
+  ): void {
+    const sp = room.spectators.get(userId);
+    const dt = room.spectatorDisconnectTimers.get(userId);
+    if (dt) clearTimeout(dt);
+    room.spectatorDisconnectTimers.delete(userId);
+    const mem = this.memberships.get(userId);
+    if (mem && mem.roomId === room.id && mem.role === 'spectator') this.memberships.delete(userId);
+    if (sp?.socketId) {
+      const sock = this.io.sockets.sockets.get(sp.socketId);
+      if (sock) {
+        sock.leave(this.channel(room.id));
+        if (sock.data.roomId === room.id) this.clearSocketRoom(sock);
+        if (notifySocket) {
+          sock.emit('room:kicked', {
+            reason:
+              reason === 'disabled'
+                ? '房主已关闭观战'
+                : reason === 'closed'
+                  ? '房间已关闭'
+                  : reason === 'timeout'
+                    ? '观战连接超时'
+                    : '已退出观战',
+          });
+        }
+      }
+    }
+    room.spectators.delete(userId);
+    if (!skipEmit) {
+      this.emitRoomState(room);
+      this.emitGameStates(room);
+      this.broadcastLobby();
+    }
+  }
+
+  private kickAllSpectators(room: Room, reasonText: string): void {
+    const ids = [...room.spectators.keys()];
+    for (const userId of ids) {
+      const sp = room.spectators.get(userId);
+      const dt = room.spectatorDisconnectTimers.get(userId);
+      if (dt) clearTimeout(dt);
+      room.spectatorDisconnectTimers.delete(userId);
+      const mem = this.memberships.get(userId);
+      if (mem && mem.roomId === room.id && mem.role === 'spectator') this.memberships.delete(userId);
+      if (sp?.socketId) {
+        const sock = this.io.sockets.sockets.get(sp.socketId);
+        if (sock) {
+          sock.leave(this.channel(room.id));
+          if (sock.data.roomId === room.id) this.clearSocketRoom(sock);
+          sock.emit('room:kicked', { reason: reasonText });
+        }
+      }
+      room.spectators.delete(userId);
+    }
+  }
+
   /**
    * Removes a human from a seat.
    * - Waiting rooms: the seat becomes empty.
    * - Active / finished games with other humans: the seat is converted to a bot so the game continues.
    * - If no humans remain, the room is destroyed.
-   * - forcedWaitingRemoval is used for waiting-room disconnects.
    */
   private removeHumanSeat(room: Room, seat: number, expectedSocketId: string | null, forcedWaitingRemoval = false): void {
     const rp = room.players[seat];
@@ -511,22 +923,20 @@ export class RoomManager {
     if (dt) clearTimeout(dt);
     room.disconnectTimers.delete(seat);
 
-    if (rp.playerId) this.playerRooms.delete(rp.playerId);
+    if (rp.userId != null) {
+      const mem = this.memberships.get(rp.userId);
+      if (mem && mem.roomId === room.id && mem.role === 'player') this.memberships.delete(rp.userId);
+    }
     if (rp.socketId) {
       const sock = this.io.sockets.sockets.get(rp.socketId);
       if (sock) {
         sock.leave(this.channel(room.id));
-        if (sock.data.roomId === room.id) {
-          sock.data.roomId = undefined;
-          sock.data.seat = undefined;
-        }
+        if (sock.data.roomId === room.id) this.clearSocketRoom(sock);
       }
     }
 
     const inGame = Boolean(room.game);
-    const waitingOnly = !inGame || forcedWaitingRemoval;
-
-    if (waitingOnly && !inGame) {
+    if (!inGame) {
       room.players[seat] = null;
       this.promoteHost(room);
       if (this.countHumans(room) === 0) {
@@ -544,10 +954,10 @@ export class RoomManager {
       return;
     }
 
-    // Convert this seat to a bot so the match can continue without the human.
     const newName = rp.name.startsWith('电脑·') ? rp.name : `电脑·${rp.name}`;
     room.players[seat] = {
-      playerId: null,
+      userId: null,
+      username: null,
       name: newName,
       isBot: true,
       connected: true,
@@ -559,6 +969,7 @@ export class RoomManager {
     }
     this.promoteHost(room);
     room.lastActivity = Date.now();
+    void forcedWaitingRemoval;
 
     if (room.game && !room.game.finalResult) {
       this.afterTransition(room);
@@ -588,58 +999,29 @@ export class RoomManager {
     room.advanceAt = null;
     for (const t of room.disconnectTimers.values()) clearTimeout(t);
     room.disconnectTimers.clear();
+    this.kickAllSpectators(room, '房间已关闭');
 
     for (const rp of room.players) {
       if (!rp) continue;
-      if (rp.playerId) this.playerRooms.delete(rp.playerId);
+      if (rp.userId != null) {
+        const mem = this.memberships.get(rp.userId);
+        if (mem && mem.roomId === room.id) this.memberships.delete(rp.userId);
+      }
       if (rp.socketId) {
         const sock = this.io.sockets.sockets.get(rp.socketId);
         if (sock) {
           sock.leave(this.channel(room.id));
-          if (sock.data.roomId === room.id) {
-            sock.data.roomId = undefined;
-            sock.data.seat = undefined;
-          }
+          if (sock.data.roomId === room.id) this.clearSocketRoom(sock);
         }
       }
     }
     this.rooms.delete(room.id);
-    if (!silent) {
-      this.broadcastLobby();
-    }
+    if (!silent) this.broadcastLobby();
   }
 
   // ------------------------------------------------------------------
-  // Game actions and bot/timer driving
+  // Game actions, bots, timers
   // ------------------------------------------------------------------
-
-  private onGameAction(socket: Socket, payload: unknown) {
-    if (!payload || typeof payload !== 'object') throw new Error('请求参数无效');
-    const rawAction = (payload as Record<string, unknown>).action;
-    const action = this.parseAction(rawAction);
-    if (!action) throw new Error('无效的游戏操作');
-
-    const roomId = socket.data.roomId as string | undefined;
-    const seat = socket.data.seat as number | undefined;
-    if (!roomId || seat == null) throw new Error('你不在任何房间中');
-    const room = this.rooms.get(roomId);
-    if (!room || !room.game) throw new Error('对局不存在');
-    const rp = room.players[seat];
-    if (!rp || rp.socketId !== socket.id) throw new Error('座位信息已失效');
-    if (room.game.finalResult) throw new Error('对局已结束');
-
-    const result = room.game.act(seat, action);
-    if (!result.ok) return { ok: false, error: result.error ?? '操作失败' };
-
-    if (action.type === 'ready') {
-      if (result.advanced) this.afterTransition(room);
-      else this.emitGameStates(room);
-      return { ok: true };
-    }
-    if (result.changed) this.afterTransition(room);
-    else this.emitGameStates(room);
-    return { ok: true };
-  }
 
   private parseAction(raw: unknown): GameAction | null {
     if (!raw || typeof raw !== 'object') return null;
@@ -668,15 +1050,64 @@ export class RoomManager {
     }
   }
 
-  private applyAction(room: Room, seat: number, action: GameAction, source: 'bot' | 'timeout'): boolean {
+  private onGameAction(socket: Socket, payload: unknown) {
+    if (!payload || typeof payload !== 'object') throw new HttpError(400, '请求参数无效');
+    const action = this.parseAction((payload as Record<string, unknown>).action);
+    if (!action) throw new HttpError(400, '无效的游戏操作');
+
+    const user = this.userOf(socket);
+    const membership = this.memberships.get(user.id);
+    if (!membership || membership.role !== 'player' || socket.data.role !== 'player') {
+      throw new HttpError(403, '观战者不能操作牌局');
+    }
+    const room = this.rooms.get(membership.roomId);
+    if (!room || !room.game) throw new HttpError(404, '对局不存在');
+    const seat = membership.seat as number;
+    const rp = room.players[seat];
+    if (!rp || rp.socketId !== socket.id) throw new HttpError(409, '座位信息已失效');
+    const game = room.game;
+    if (game.finalResult) throw new HttpError(409, '对局已结束');
+
+    const rBefore = game.round;
+    const beforeCtx = {
+      roundWind: rBefore?.roundWind ?? null,
+      handNumber: rBefore?.handNumber ?? null,
+      honba: rBefore?.honba ?? null,
+      logs: rBefore ? [...rBefore.logs] : [],
+    };
+    const result = game.act(seat, action);
+    if (!result.ok) return { ok: false, error: result.error ?? '操作失败' };
+
+    this.recordReplayAction(room, seat, action, beforeCtx);
+    this.logUser(socket, `game_${action.type}`, {
+      roomId: room.id,
+      round: beforeCtx.roundWind != null ? roundLabel(beforeCtx.roundWind, beforeCtx.handNumber ?? 1) : null,
+      action: action.type === 'call' ? { type: 'call', optionId: action.optionId } : action,
+    });
+
+    if (action.type === 'ready') {
+      if (result.advanced) this.afterTransition(room);
+      else this.emitGameStates(room);
+      return { ok: true };
+    }
+    if (result.changed) this.afterTransition(room);
+    else this.emitGameStates(room);
+    return { ok: true };
+  }
+
+  private applyAction(room: Room, seat: number, action: GameAction, _source: 'bot' | 'timeout'): boolean {
     const game = room.game;
     if (!game) return false;
+    const rBefore = game.round;
+    const beforeCtx = {
+      roundWind: rBefore?.roundWind ?? null,
+      handNumber: rBefore?.handNumber ?? null,
+      honba: rBefore?.honba ?? null,
+      logs: rBefore ? [...rBefore.logs] : [],
+    };
     const res = game.act(seat, action);
-    if (!res.ok) {
-      // Stale timer or bot attempt on an old state: ignore quietly.
-      void source;
-      return false;
-    }
+    if (!res.ok) return false;
+    this.recordReplayAction(room, seat, action, beforeCtx);
     if (res.changed) this.afterTransition(room);
     else this.emitGameStates(room);
     return true;
@@ -697,6 +1128,7 @@ export class RoomManager {
       room.advanceAt = Date.now() + this.config.resultDelayMs;
     }
 
+    this.recordTransition(room);
     this.emitRoomState(room);
     this.emitGameStates(room);
     this.broadcastLobby();
@@ -732,8 +1164,7 @@ export class RoomManager {
             const cur = game.round;
             if (!cur || cur.phase !== 'calls' || !cur.pending) return;
             if (!cur.pending.options[seat] || hasOwn(cur.pending.responses, seat)) return;
-            const action = chooseBotAction(game, seat);
-            this.applyAction(room, seat, action, 'bot');
+            this.applyAction(room, seat, chooseBotAction(game, seat), 'bot');
           });
         } else {
           this.scheduleDecision(room, seat, this.config.callTimeoutMs, () => {
@@ -755,8 +1186,7 @@ export class RoomManager {
         if (room.version !== version) return;
         const cur = game.round;
         if (!cur || cur.phase !== 'discard' || cur.turn !== seat) return;
-        const action = chooseBotAction(game, seat);
-        this.applyAction(room, seat, action, 'bot');
+        this.applyAction(room, seat, chooseBotAction(game, seat), 'bot');
       });
     } else {
       this.scheduleDecision(room, seat, this.config.turnTimeoutMs, () => {
@@ -778,33 +1208,7 @@ export class RoomManager {
   }
 
   private kindOfTile(tile: Tile): number {
-    switch (tile) {
-      case '0m':
-        return 4;
-      case '0p':
-        return 13;
-      case '0s':
-        return 22;
-      case 'E':
-        return 27;
-      case 'S':
-        return 28;
-      case 'W':
-        return 29;
-      case 'N':
-        return 30;
-      case 'P':
-        return 31;
-      case 'F':
-        return 32;
-      case 'C':
-        return 33;
-      default: {
-        const suit = tile[1];
-        const base = suit === 'm' ? 0 : suit === 'p' ? 9 : 18;
-        return base + Number(tile[0]) - 1;
-      }
-    }
+    return kindOf(tile);
   }
 
   private scheduleDecision(room: Room, seat: number, delay: number, fn: () => void): void {
@@ -839,6 +1243,139 @@ export class RoomManager {
   }
 
   // ------------------------------------------------------------------
+  // Replay recording & persistence
+  // ------------------------------------------------------------------
+
+  private recordReplayAction(
+    room: Room,
+    seat: number,
+    action: GameAction,
+    before: { roundWind: number | null; handNumber: number | null; honba: number | null; logs: string[] },
+  ): void {
+    const draft = room.replay;
+    const game = room.game;
+    if (!draft || !game) return;
+    const playerName = game.players[seat]?.name ?? `座位${seat + 1}`;
+    const r = game.round;
+    const afterLogs = r ? r.logs : [];
+    let summary: string;
+    if (action.type === 'ready') {
+      summary = `${playerName} 准备继续`;
+    } else if (action.type === 'pass') {
+      summary = `${playerName} 跳过`;
+    } else {
+      const newLogs = diffLogs(before.logs, afterLogs);
+      summary = newLogs.length > 0 ? newLogs.join('；') : `${playerName} ${action.type}`;
+    }
+    appendReplayEvent(draft, {
+      roundWind: before.roundWind,
+      handNumber: before.handNumber,
+      honba: before.honba,
+      type: action.type,
+      seat,
+      summary,
+      payload: { action },
+    });
+  }
+
+  private recordTransition(room: Room): void {
+    const draft = room.replay;
+    const game = room.game;
+    if (!draft || !game) return;
+    const r: RoundState | null = game.round;
+
+    if (r && r.phase !== 'ended' && r !== (draft.lastHandRef as RoundState | null)) {
+      draft.lastHandRef = r;
+      appendReplayEvent(draft, {
+        roundWind: r.roundWind,
+        handNumber: r.handNumber,
+        honba: r.honba,
+        type: 'handStart',
+        seat: null,
+        summary: `${roundLabel(r.roundWind, r.handNumber)} 开始 · 庄家 ${game.players[r.dealer]?.name ?? '东家'} · ${r.honba}本场`,
+        payload: {
+          roundLabel: roundLabel(r.roundWind, r.handNumber),
+          dealer: r.dealer,
+          honba: r.honba,
+          doraIndicators: [...r.doraIndicators],
+          players: r.players.map((p) => ({
+            seat: p.seat,
+            name: game.players[p.seat].name,
+            points: game.players[p.seat].points,
+          })),
+        },
+      });
+    }
+
+    if (r && r.result && draft.lastResultRef !== r.result) {
+      draft.lastResultRef = r.result;
+      draft.roundsPlayed += 1;
+      appendReplayEvent(draft, {
+        roundWind: r.roundWind,
+        handNumber: r.handNumber,
+        honba: r.honba,
+        type: 'roundEnd',
+        seat: null,
+        summary: r.result.message,
+        payload: r.result,
+      });
+    }
+
+    if (game.finalResult && !draft.finalized) {
+      draft.finalized = true;
+      appendReplayEvent(draft, {
+        roundWind: r?.roundWind ?? null,
+        handNumber: r?.handNumber ?? null,
+        honba: r?.honba ?? null,
+        type: 'matchEnd',
+        seat: null,
+        summary: `对局结束：${game.finalResult.reason}`,
+        payload: { finalResult: game.finalResult },
+      });
+      void this.persistMatch(room, draft, game.finalResult);
+    }
+  }
+
+  private async persistMatch(room: Room, draft: MatchRecordDraft, finalResult: FinalResultView): Promise<void> {
+    const endedAt = new Date();
+    try {
+      const matchId = await this.history.saveMatch({
+        roomCode: room.id,
+        rules: draft.rules,
+        startedAt: draft.startedAt,
+        endedAt,
+        finalResult,
+        roundsPlayed: draft.roundsPlayed,
+        events: [...draft.events],
+        owners: draft.owners,
+      });
+      // Per-user behavior entries for the finished match.
+      for (const owner of draft.owners) {
+        if (owner.userId == null) continue;
+        const standing = finalResult.standings.find((s) => s.seat === owner.seat);
+        if (!standing) continue;
+        await this.auth.logBehavior({
+          userId: owner.userId,
+          username: owner.username ?? owner.name,
+          action: 'match_finished',
+          detail: {
+            matchId,
+            roomId: room.id,
+            rank: standing.rank,
+            points: standing.points,
+            finalScore: standing.finalScore,
+            rules: draft.rules,
+          },
+        });
+      }
+      this.io.to(this.channel(room.id)).emit('match:recorded', { roomId: room.id, matchId });
+    } catch (err) {
+      // eslint-disable-next-line no-console
+      console.error('[history] failed to persist match:', err);
+    }
+  }
+
+  // ------------------------------------------------------------------
   // Serialization / broadcasting
   // ------------------------------------------------------------------
 
@@ -846,12 +1383,13 @@ export class RoomManager {
     return `room:${roomId}`;
   }
 
-  private roomView(room: Room, mySeat = 0): RoomView {
+  private roomView(room: Room, mySeat: number): RoomView {
+    const phase: RoomPhase = room.game?.finalResult ? 'finished' : room.phase;
     return {
       id: room.id,
       rules: { ...room.rules },
       hostSeat: room.hostSeat,
-      phase: room.phase,
+      phase,
       players: room.players.map((rp, seat) =>
         rp
           ? {
@@ -863,18 +1401,25 @@ export class RoomManager {
             }
           : null,
       ),
+      spectators: [...room.spectators.values()].map((s) => ({ name: s.name, connected: s.connected })),
+      spectatorCount: room.spectators.size,
+      allowSpectators: room.allowSpectators,
+      hasPassword: Boolean(room.passwordHash),
       createdAt: room.createdAt,
       mySeat,
     };
   }
 
   private lobbyList(): LobbyRoomSummary[] {
-    const list: LobbyRoomSummary[] = [];
+    const list: (LobbyRoomSummary & { _order: number })[] = [];
     for (const room of this.rooms.values()) {
-      if (room.phase !== 'waiting' || room.game) continue;
+      const phase: RoomPhase = room.game?.finalResult ? 'finished' : room.phase;
+      if (phase === 'finished') continue;
+      if (phase === 'playing' && !room.allowSpectators) continue;
       const seats = room.players.filter((p): p is RoomPlayer => p !== null);
-      if (seats.length >= room.rules.playerCount) continue;
+      if (seats.length === 0) continue;
       const host = room.players[room.hostSeat] ?? seats[0];
+      const emptySeats = room.rules.playerCount - seats.length;
       list.push({
         id: room.id,
         rules: { ...room.rules },
@@ -882,11 +1427,22 @@ export class RoomManager {
         humans: seats.filter((p) => !p.isBot).length,
         bots: seats.filter((p) => p.isBot).length,
         total: room.rules.playerCount,
-        emptySeats: room.rules.playerCount - seats.length,
+        emptySeats,
+        phase: phase === 'playing' ? 'playing' : 'waiting',
+        allowSpectators: room.allowSpectators,
+        hasPassword: Boolean(room.passwordHash),
+        joinable: phase === 'waiting' && emptySeats > 0,
+        spectatorCount: room.spectators.size,
         createdAt: room.createdAt,
+        _order: phase === 'waiting' ? 0 : 1,
       });
     }
-    return list.sort((a, b) => b.createdAt - a.createdAt);
+    return list
+      .sort((a, b) => (a._order !== b._order ? a._order - b._order : b.createdAt - a.createdAt))
+      .map(({ _order, ...rest }) => {
+        void _order;
+        return rest;
+      });
   }
 
   private emitRoomState(room: Room): void {
@@ -895,6 +1451,11 @@ export class RoomManager {
       if (!rp || rp.isBot || !rp.connected || !rp.socketId) continue;
       const sock = this.io.sockets.sockets.get(rp.socketId);
       sock?.emit('room:state', this.roomView(room, seat));
+    }
+    for (const sp of room.spectators.values()) {
+      if (!sp.connected || !sp.socketId) continue;
+      const sock = this.io.sockets.sockets.get(sp.socketId);
+      sock?.emit('room:state', this.roomView(room, -1));
     }
   }
 
@@ -908,7 +1469,19 @@ export class RoomManager {
       const sock = this.io.sockets.sockets.get(rp.socketId);
       if (!sock) continue;
       const view: GamePush = {
-        ...serializeGame(game, seat, { connected, gameId: room.id }),
+        ...serializeGame(game, seat, { connected, gameId: room.id, spectator: false }),
+        roomId: room.id,
+        advanceAt: room.advanceAt,
+        version: room.version,
+      };
+      sock.emit('game:state', view);
+    }
+    for (const sp of room.spectators.values()) {
+      if (!sp.connected || !sp.socketId) continue;
+      const sock = this.io.sockets.sockets.get(sp.socketId);
+      if (!sock) continue;
+      const view: GamePush = {
+        ...serializeGame(game, 0, { connected, gameId: room.id, spectator: true }),
         roomId: room.id,
         advanceAt: room.advanceAt,
         version: room.version,
@@ -939,3 +1512,4 @@ export class RoomManager {
 
 // Re-exported for consumers that only import from rooms.
 export type { RoundResultView, FinalResultView };
+export type { Tile };

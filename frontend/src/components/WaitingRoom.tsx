@@ -13,12 +13,15 @@ interface WaitingRoomProps {
 export default function WaitingRoom({ room, connected, onError, onLeave }: WaitingRoomProps) {
   const [busy, setBusy] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
+  const [editingPw, setEditingPw] = useState(false);
+  const [pwDraft, setPwDraft] = useState('');
 
   const n = room.rules.playerCount;
   const sanma = n === 3;
   const occupied = room.players.filter(Boolean).length;
-  const me = room.players[room.mySeat];
-  const isHost = Boolean(me?.isHost);
+  const spectating = room.mySeat < 0;
+  const me = spectating ? null : room.players[room.mySeat];
+  const isHost = !spectating && Boolean(me?.isHost);
 
   const copyCode = async () => {
     try {
@@ -52,6 +55,32 @@ export default function WaitingRoom({ room, connected, onError, onLeave }: Waiti
     const res = await emitAck('room:start', { roomId: room.id });
     setBusy(null);
     if (!res.ok) onError(res.error ?? '开始对局失败');
+  };
+
+  const toggleSpectators = async () => {
+    if (busy) return;
+    setBusy('settings');
+    const res = await emitAck('room:updateSettings', { roomId: room.id, allowSpectators: !room.allowSpectators });
+    setBusy(null);
+    if (!res.ok) onError(res.error ?? '修改观战设置失败');
+  };
+
+  const savePassword = async (clear: boolean) => {
+    if (busy) return;
+    const value = clear ? '' : pwDraft;
+    if (!clear && (value.length < 4 || value.length > 32)) {
+      onError('房间密码需为 4–32 位（清除密码请点击“清除密码”）');
+      return;
+    }
+    setBusy('settings');
+    const res = await emitAck('room:updateSettings', { roomId: room.id, password: value });
+    setBusy(null);
+    if (!res.ok) {
+      onError(res.error ?? '修改房间密码失败');
+      return;
+    }
+    setEditingPw(false);
+    setPwDraft('');
   };
 
   const leave = async () => {
@@ -103,6 +132,10 @@ export default function WaitingRoom({ room, connected, onError, onLeave }: Waiti
             <button type="button" className="secondary-btn" onClick={() => void copyCode()}>
               {copied ? '已复制房间号' : '复制房间号'}
             </button>
+            <div className="room-code-badges">
+              <span className={room.hasPassword ? 'has-lock' : ''}>{room.hasPassword ? '已设置密码' : '无密码'}</span>
+              <span>{room.allowSpectators ? `允许观战${room.spectatorCount > 0 ? ` · ${room.spectatorCount} 人` : ''}` : '禁止观战'}</span>
+            </div>
           </div>
         </section>
 
@@ -168,6 +201,101 @@ export default function WaitingRoom({ room, connected, onError, onLeave }: Waiti
               ))}
             </div>
 
+            <div className="room-settings-card">
+              <div className="room-settings-head">
+                <div>
+                  <strong>房间设置</strong>
+                  <small>{isHost ? '房主可调整观战与密码，观众在房间被关闭观战时会立即退出' : '仅房主可调整；你可以把房间号与密码发给好友或观战者'}</small>
+                </div>
+                <span className="settings-role-pill">{isHost ? '房主控制' : '只读'}</span>
+              </div>
+              <div className="room-settings-grid">
+                <div className="setting-item">
+                  <div className="setting-copy">
+                    <span>观战</span>
+                    <b>{room.allowSpectators ? '允许观战' : '禁止观战'}</b>
+                    <small>
+                      {room.allowSpectators
+                        ? room.spectators.length > 0
+                          ? `观战席：${room.spectators.map((s) => s.name).join('、')}`
+                          : '当前暂无观战者'
+                        : '观战者不可加入'}
+                    </small>
+                  </div>
+                  {isHost && (
+                    <button
+                      type="button"
+                      className={`setting-toggle ${room.allowSpectators ? 'on' : ''}`}
+                      onClick={() => void toggleSpectators()}
+                      disabled={busy !== null}
+                    >
+                      {room.allowSpectators ? '关闭观战' : '开启观战'}
+                    </button>
+                  )}
+                </div>
+                <div className="setting-item">
+                  <div className="setting-copy">
+                    <span>房间密码</span>
+                    <b>{room.hasPassword ? '已设置密码' : '未设置密码'}</b>
+                    <small>{room.hasPassword ? '好友需输入密码加入或观战；不会被一键加入匹配' : '任何玩家可通过房间号或一键加入进入'}</small>
+                  </div>
+                  {isHost && !editingPw && (
+                    <div className="setting-actions">
+                      <button
+                        type="button"
+                        className="secondary-btn"
+                        onClick={() => {
+                          setEditingPw(true);
+                          setPwDraft('');
+                        }}
+                        disabled={busy !== null}
+                      >
+                        {room.hasPassword ? '修改密码' : '设置密码'}
+                      </button>
+                      {room.hasPassword && (
+                        <button
+                          type="button"
+                          className="ghost-btn danger"
+                          onClick={() => void savePassword(true)}
+                          disabled={busy !== null}
+                        >
+                          清除密码
+                        </button>
+                      )}
+                    </div>
+                  )}
+                </div>
+              </div>
+              {isHost && editingPw && (
+                <div className="password-edit-row">
+                  <input
+                    className="text-input"
+                    type="password"
+                    value={pwDraft}
+                    maxLength={32}
+                    onChange={(e) => setPwDraft(e.target.value)}
+                    placeholder="输入新的房间密码（4–32 位）"
+                    disabled={busy !== null}
+                    autoFocus
+                  />
+                  <button type="button" className="primary-btn" onClick={() => void savePassword(false)} disabled={busy !== null}>
+                    保存密码
+                  </button>
+                  <button
+                    type="button"
+                    className="ghost-btn"
+                    onClick={() => {
+                      setEditingPw(false);
+                      setPwDraft('');
+                    }}
+                    disabled={busy !== null}
+                  >
+                    取消
+                  </button>
+                </div>
+              )}
+            </div>
+
             <div className="waiting-actions">
               {isHost ? (
                 <>
@@ -192,11 +320,11 @@ export default function WaitingRoom({ room, connected, onError, onLeave }: Waiti
               ) : (
                 <div className="waiting-note">
                   <span className="pulse-dot" />
-                  等待房主开始对局…
+                  {spectating ? '已进入观战，等待房主开始对局…' : '等待房主开始对局…'}
                 </div>
               )}
               <button type="button" className="ghost-btn danger" onClick={() => void leave()} disabled={busy !== null}>
-                离开房间
+                {spectating ? '退出观战' : '离开房间'}
               </button>
             </div>
             {isHost && occupied < n && (
@@ -204,8 +332,11 @@ export default function WaitingRoom({ room, connected, onError, onLeave }: Waiti
                 还有 {n - occupied} 个空位。可以继续等待好友加入，或现在开始并自动由电脑补齐。
               </p>
             )}
-            {!isHost && (
+            {!isHost && !spectating && (
               <p className="waiting-hint">你已入座，房主开始后会自动进入对局界面，请保持页面打开。</p>
+            )}
+            {spectating && (
+              <p className="waiting-hint">你正在观战：房主开始后会自动进入观战牌桌，观战者无法操作牌局，也不可见玩家手牌。</p>
             )}
           </div>
 

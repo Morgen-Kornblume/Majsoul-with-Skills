@@ -68,7 +68,19 @@ function isFuriten(p: ClientPlayerView): boolean {
   return p.tempFuriten || p.riichiFuriten;
 }
 
-function PlayerTag({ player, game, variant, active }: { player: ClientPlayerView; game: GamePush; variant: 'me' | 'compact'; active: boolean }) {
+function PlayerTag({
+  player,
+  game,
+  variant,
+  active,
+  hideYouBadge = false,
+}: {
+  player: ClientPlayerView;
+  game: GamePush;
+  variant: 'me' | 'compact';
+  active: boolean;
+  hideYouBadge?: boolean;
+}) {
   const riichiLabel = player.doubleRiichi ? '两立直' : '立直';
   const waits = player.seat === game.mySeat ? (game.myWaits.length > 0 ? game.myWaits : player.waits ?? []) : [];
   const showWaits = waits.length > 0 && !game.finalResult;
@@ -81,7 +93,7 @@ function PlayerTag({ player, game, variant, active }: { player: ClientPlayerView
       <div className="tag-main">
         <div className="tag-name-line">
           <span className="tag-name" title={player.name}>{player.name}</span>
-          {variant === 'me' && <span className="badge teal">你</span>}
+          {variant === 'me' && !hideYouBadge && <span className="badge teal">你</span>}
           {player.riichi && <span className="mini-tag riichi">{riichiLabel}</span>}
           {player.ippatsu && <span className="mini-tag ippatsu">一发</span>}
           {isFuriten(player) && <span className="mini-tag furiten">振听</span>}
@@ -265,6 +277,7 @@ export default function GameTable({ game, room, connected, onError, onLeave }: G
   const r = game.round;
   const mySeat = game.mySeat;
   const n = game.rules.playerCount;
+  const spectating = Boolean(game.spectator);
   const me = r?.players[mySeat];
 
   const viewportRef = useRef<HTMLDivElement>(null);
@@ -301,10 +314,10 @@ export default function GameTable({ game, room, connected, onError, onLeave }: G
     onLeave();
   };
 
-  const autoKey = r && game.stage === 'discard' && r.turn === mySeat ? `${game.version}:${r.turn}` : '';
+  const autoKey = r && !spectating && game.stage === 'discard' && r.turn === mySeat ? `${game.version}:${r.turn}` : '';
 
   useEffect(() => {
-    if (!autoKey || !r || game.stage !== 'discard') return;
+    if (!autoKey || !r || spectating || game.stage !== 'discard') return;
     const a = game.actions;
     if (!a.riichiOnlyDrawn || !a.canDiscard || a.canTsumo) return;
     if (a.ankanKinds.length > 0 || a.kakanKinds.length > 0 || a.canKita) return;
@@ -316,7 +329,7 @@ export default function GameTable({ game, room, connected, onError, onLeave }: G
       void sendAction({ type: 'discard', tile: drawn });
     }, 520);
     return () => window.clearTimeout(timer);
-  }, [autoKey, game.actions, game.stage, mySeat, r, sendAction]);
+  }, [autoKey, game.actions, game.stage, mySeat, r, sendAction, spectating]);
 
   if (!r || !me) {
     return (
@@ -330,19 +343,19 @@ export default function GameTable({ game, room, connected, onError, onLeave }: G
   }
 
   const actions = game.actions;
-  const isMyTurn = game.stage === 'discard' && r.turn === mySeat;
+  const isMyTurn = !spectating && game.stage === 'discard' && r.turn === mySeat;
   const canAct = isMyTurn && actions.canDiscard;
   const inCalls = game.stage === 'calls';
   const pending = r.pending;
-  const pendingFromMe = pending?.from === mySeat;
-  const showCallButtons = inCalls && actions.calls.length > 0 && !actions.waiting;
+  const pendingFromMe = !spectating && pending?.from === mySeat;
+  const showCallButtons = !spectating && inCalls && actions.calls.length > 0 && !actions.waiting;
   const activeSeat = pending ? pending.from : r.context !== 'ended' ? r.turn : -1;
 
   let hudStatus = '';
-  if (game.stage === 'matchEnded') hudStatus = '对局结束';
-  else if (game.stage === 'roundEnded') hudStatus = '本局结束';
-  else if (inCalls) hudStatus = pendingFromMe ? '等待其他玩家回应…' : '鸣牌 / 荣和判定中…';
-  else hudStatus = r.turn === mySeat ? '你的回合' : `轮到 ${r.players[r.turn]?.name ?? ''}`;
+  if (game.stage === 'matchEnded') hudStatus = spectating ? '观战结束' : '对局结束';
+  else if (game.stage === 'roundEnded') hudStatus = spectating ? '本局结束 · 等待玩家继续' : '本局结束';
+  else if (inCalls) hudStatus = spectating ? '观战中 · 等待鸣牌 / 荣和判定…' : pendingFromMe ? '等待其他玩家回应…' : '鸣牌 / 荣和判定中…';
+  else hudStatus = isMyTurn ? '你的回合' : spectating ? `观战中 · 轮到 ${r.players[r.turn]?.name ?? ''}` : `轮到 ${r.players[r.turn]?.name ?? ''}`;
 
   const clickTile = (tile: string, isDrawn: boolean) => {
     if (!canAct || busy) return;
@@ -392,7 +405,7 @@ export default function GameTable({ game, room, connected, onError, onLeave }: G
   };
 
   return (
-    <div className="game-shell">
+    <div className={`game-shell ${spectating ? 'spectating' : ''}`}>
       <header className="game-hud">
         <div className="hud-left">
           <div className="hud-brand">
@@ -402,9 +415,10 @@ export default function GameTable({ game, room, connected, onError, onLeave }: G
           <span className="hud-chip">房间 {room.id}</span>
           <span className="hud-chip accent">{modeName(game.rules)}</span>
           <span className="hud-chip">{r.roundLabel} · {r.honba}本场</span>
+          {spectating && <span className="hud-chip watch">观战</span>}
         </div>
         <div className="hud-center">
-          <span className={`hud-status-dot ${isMyTurn ? 'mine' : ''} ${inCalls ? 'calls' : ''}`} />
+          <span className={`hud-status-dot ${isMyTurn ? 'mine' : ''} ${inCalls ? 'calls' : ''} ${spectating ? 'watching' : ''}`} />
           <span className="hud-status-text">{hudStatus}</span>
         </div>
         <div className="hud-right">
@@ -415,7 +429,7 @@ export default function GameTable({ game, room, connected, onError, onLeave }: G
           </button>
           <button type="button" className="hud-btn danger" onClick={handleLeave}>
             <CircleIcon name="leave" />
-            退出
+            {spectating ? '退出观战' : '退出'}
           </button>
         </div>
       </header>
@@ -448,14 +462,27 @@ export default function GameTable({ game, room, connected, onError, onLeave }: G
           {me && positionOf(mySeat, mySeat, n) === 'bottom' && (
             <>
               <div className="bottom-tag">
-                <PlayerTag player={me} game={game} variant="me" active={r.context !== 'ended' && activeSeat === mySeat} />
+                <PlayerTag
+                  player={me}
+                  game={game}
+                  variant="me"
+                  active={r.context !== 'ended' && activeSeat === mySeat}
+                  hideYouBadge={spectating}
+                />
               </div>
               <MeldsZone player={me} pos="bottom" />
               <River player={me} pos="bottom" />
             </>
           )}
 
-          <div className={`hand-bottom ${canAct ? 'can-act' : ''} ${riichiMode ? 'riichi-selecting' : ''}`}>
+          {spectating ? (
+            <div className="hand-bottom spectator-hand" aria-label={`${me.name} 的手牌（${me.concealedCount} 张）`}>
+              {Array.from({ length: me.concealedCount }).map((_, i) => (
+                <Tile key={i} tile="E" size="xl" faceDown />
+              ))}
+            </div>
+          ) : (
+            <div className={`hand-bottom ${canAct ? 'can-act' : ''} ${riichiMode ? 'riichi-selecting' : ''}`}>
             {(me.hand ?? []).map((t, i) => {
               const candidate = actions.riichiDiscardKinds.includes(kindOf(t));
               const lockedByRiichi = actions.riichiOnlyDrawn && canAct;
@@ -490,9 +517,10 @@ export default function GameTable({ game, room, connected, onError, onLeave }: G
                   </div>
                 );
               })()}
-          </div>
+            </div>
+          )}
 
-          {(game.stage === 'calls' || isMyTurn) && (
+          {!spectating && (game.stage === 'calls' || isMyTurn) && (
             <div className={`action-bar ${riichiMode ? 'riichi-mode' : ''}`}>
               {game.stage === 'discard' && isMyTurn && riichiMode && (
                 <>

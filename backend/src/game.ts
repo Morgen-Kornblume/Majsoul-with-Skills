@@ -34,6 +34,7 @@ import {
   describeScore,
   isKokushiSingleWait,
   scoreHand,
+  scoreNagashiMangan,
   type ScoreContext,
 } from './scoring';
 
@@ -98,13 +99,14 @@ export interface NextRoundInfo {
 }
 
 export interface RoundResultView {
-  reason: 'tsumo' | 'ron' | 'draw' | 'abortive';
+  reason: 'tsumo' | 'ron' | 'nagashi' | 'draw' | 'abortive';
   winners: WinnerInfo[];
   loserSeat: number | null;
   via?: Exclude<RonVia, 'discard'>;
   delta: number[];
   tenpaiSeats: number[];
   notenSeats: number[];
+  nagashiSeats?: number[];
   abortiveReason?: AbortiveReason;
   revealed: RevealedHand[];
   honbaBefore: number;
@@ -1523,6 +1525,13 @@ export class MahjongGame {
   // Round endings
   // ------------------------------------------------------------------
 
+  private isNagashiEligible(seat: number): boolean {
+    const r = this.round!;
+    const p = r.players[seat];
+    if (p.discards.length === 0) return false;
+    return p.discards.every((d) => !d.called && isOrphan(kindOf(d.tile)));
+  }
+
   private exhaustiveDraw(): void {
     const r = this.round!;
     const n = this.playerCount;
@@ -1539,6 +1548,71 @@ export class MahjongGame {
       else notenSeats.push(p.seat);
     }
 
+    const revealed: RevealedHand[] = r.players.map((p) => ({
+      seat: p.seat,
+      hand: sortTiles(p.concealed),
+      melds: p.melds.map((m) => ({ ...m, tiles: [...m.tiles] })),
+      kita: [...p.kita],
+      waits: waitsMap.get(p.seat) ?? [],
+      tenpai: (waitsMap.get(p.seat)?.length ?? 0) > 0,
+    }));
+
+    const dealerContinues = tenpaiSeats.includes(this.dealer);
+    const honbaNext = r.honba + 1;
+
+    const nagashiSeats = r.players.map((p) => p.seat).filter((seat) => this.isNagashiEligible(seat));
+    if (nagashiSeats.length > 0) {
+      // 雀魂规则：流局满贯按流局处理——替代不听罚符，不收本场费 / 立直棒，
+      // 本场 +1，是否连庄仍由庄家是否听牌决定。多名达成者各按满贯自摸分别结算。
+      const winners: WinnerInfo[] = [];
+      for (const seat of nagashiSeats) {
+        const score = scoreNagashiMangan(this.rules, seat, this.dealer);
+        for (const pay of score.payments) {
+          this.players[pay.from].points -= pay.amount;
+          this.players[seat].points += pay.amount;
+          delta[pay.from] -= pay.amount;
+          delta[seat] += pay.amount;
+        }
+        const p = r.players[seat];
+        winners.push({
+          seat,
+          from: null,
+          winningTile: '',
+          tsumo: true,
+          score,
+          hand: sortTiles(p.concealed),
+          melds: p.melds.map((m) => ({ ...m, tiles: [...m.tiles] })),
+          kita: [...p.kita],
+        });
+      }
+      const winnerBySeat = new Map(winners.map((w) => [w.seat, w]));
+      const nagashiRevealed: RevealedHand[] = r.players.map((p) => {
+        const w = winnerBySeat.get(p.seat);
+        if (w) return this.revealForWinner(w);
+        return revealed.find((rv) => rv.seat === p.seat)!;
+      });
+      const message = `流局满贯：${nagashiSeats
+        .map((s) => this.seatLabel(s))
+        .join('、')}（按满贯自摸结算，不适用不听罚符；本局按流局处理）`;
+      this.pushLog(message);
+      const result: RoundResultView = {
+        reason: 'nagashi',
+        winners,
+        loserSeat: null,
+        delta,
+        tenpaiSeats,
+        notenSeats,
+        nagashiSeats,
+        revealed: nagashiRevealed,
+        honbaBefore: r.honba,
+        sticksAwarded: null,
+        next: null,
+        message,
+      };
+      this.commitRoundEnd(result, 'draw', dealerContinues, honbaNext);
+      return;
+    }
+
     if (tenpaiSeats.length > 0 && notenSeats.length > 0) {
       const perNoten = c.notenPenalty / notenSeats.length;
       const perTenpai = c.notenPenalty / tenpaiSeats.length;
@@ -1552,17 +1626,6 @@ export class MahjongGame {
       }
     }
 
-    const revealed: RevealedHand[] = r.players.map((p) => ({
-      seat: p.seat,
-      hand: sortTiles(p.concealed),
-      melds: p.melds.map((m) => ({ ...m, tiles: [...m.tiles] })),
-      kita: [...p.kita],
-      waits: waitsMap.get(p.seat) ?? [],
-      tenpai: (waitsMap.get(p.seat)?.length ?? 0) > 0,
-    }));
-
-    const dealerContinues = tenpaiSeats.includes(this.dealer);
-    const honbaNext = r.honba + 1;
     const penaltyText =
       tenpaiSeats.length > 0 && notenSeats.length > 0
         ? `不听罚符 ${c.notenPenalty} 点`

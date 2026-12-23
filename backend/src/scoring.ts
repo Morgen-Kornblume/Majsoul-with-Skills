@@ -659,3 +659,45 @@ export function describeScore(score: ScoreResult): string {
 export function isKokushiSingleWait(score: ScoreResult): boolean {
   return score.valid && score.yakuman.some((y) => y.name === '国士无双');
 }
+
+/**
+ * Nagashi mangan (流局满贯): treated as a mangan tsumo for payment,
+ * but as an exhaustive draw for progression (dealer tenpai decides renchan,
+ * honba +1, no honba fee / riichi sticks are collected this hand).
+ */
+export function scoreNagashiMangan(rules: GameRules, winnerSeat: number, dealerSeat: number): ScoreResult {
+  const n = rules.playerCount;
+  const isDealer = winnerSeat === dealerSeat;
+  const basePoints = 2000;
+  const basePayments: Payment[] = [];
+  for (let s = 0; s < n; s++) {
+    if (s === winnerSeat) continue;
+    const mult = isDealer ? 2 : s === dealerSeat ? 2 : 1;
+    basePayments.push({ from: s, amount: ceil100(basePoints * mult) });
+  }
+  const baseTotal = basePayments.reduce((sum, p) => sum + p.amount, 0);
+  let pointsLabel: string;
+  if (isDealer) {
+    pointsLabel = `${basePayments[0]?.amount ?? 0} all`;
+  } else {
+    const dealerPay = basePayments.find((p) => p.from === dealerSeat)?.amount ?? 0;
+    const otherPay = basePayments.find((p) => p.from !== dealerSeat)?.amount ?? 0;
+    pointsLabel = `${otherPay}-${dealerPay}`;
+  }
+  return {
+    valid: true,
+    han: 5,
+    fu: 20,
+    yaku: [{ name: '流局满贯', han: 5 }],
+    yakuman: [],
+    yakumanUnits: 0,
+    limitLabel: '满贯',
+    basePoints,
+    basePayments,
+    payments: basePayments.map((p) => ({ ...p })),
+    baseTotal,
+    honbaBonus: 0,
+    total: baseTotal,
+    pointsLabel,
+  };
+}

@@ -18,29 +18,43 @@ const config: Partial<ServerConfig> = {
   reconnectGraceMs: envNumber('RECONNECT_GRACE_MS', DEFAULT_CONFIG.reconnectGraceMs),
   roomIdleCleanupMs: envNumber('ROOM_IDLE_CLEANUP_MS', DEFAULT_CONFIG.roomIdleCleanupMs),
   sweepIntervalMs: envNumber('SWEEP_INTERVAL_MS', DEFAULT_CONFIG.sweepIntervalMs),
+  adminUsername: process.env.ADMIN_USERNAME || DEFAULT_CONFIG.adminUsername,
+  adminPassword: process.env.ADMIN_PASSWORD || DEFAULT_CONFIG.adminPassword,
+  sessionDays: envNumber('AUTH_SESSION_DAYS', DEFAULT_CONFIG.sessionDays),
 };
 
-const built = buildServer(config);
-const port = built.config.port;
+async function main(): Promise<void> {
+  // buildServer connects to MySQL (with retries), bootstraps tables and seeds the admin account.
+  const built = await buildServer(config);
+  const port = built.config.port;
 
-built.httpServer.listen(port, () => {
-  // eslint-disable-next-line no-console
-  console.log(`[majsoul-skills] backend listening on :${port} (botDelay=${built.config.botDelayMs}ms, resultDelay=${built.config.resultDelayMs}ms)`);
-});
+  built.httpServer.listen(port, () => {
+    // eslint-disable-next-line no-console
+    console.log(
+      `[majsoul-skills] backend listening on :${port} (botDelay=${built.config.botDelayMs}ms, resultDelay=${built.config.resultDelayMs}ms, db=${built.db.config.host}:${built.db.config.port}/${built.db.config.database})`,
+    );
+  });
 
-let shuttingDown = false;
-async function shutdown(signal: string): Promise<void> {
-  if (shuttingDown) return;
-  shuttingDown = true;
-  // eslint-disable-next-line no-console
-  console.log(`[majsoul-skills] received ${signal}, shutting down...`);
-  try {
-    await built.close();
-  } catch {
-    // ignore close errors during shutdown
+  let shuttingDown = false;
+  async function shutdown(signal: string): Promise<void> {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    // eslint-disable-next-line no-console
+    console.log(`[majsoul-skills] received ${signal}, shutting down...`);
+    try {
+      await built.close();
+    } catch {
+      // ignore close errors during shutdown
+    }
+    process.exit(0);
   }
-  process.exit(0);
+
+  process.on('SIGINT', () => void shutdown('SIGINT'));
+  process.on('SIGTERM', () => void shutdown('SIGTERM'));
 }
 
-process.on('SIGINT', () => void shutdown('SIGINT'));
-process.on('SIGTERM', () => void shutdown('SIGTERM'));
+main().catch((err) => {
+  // eslint-disable-next-line no-console
+  console.error('[majsoul-skills] failed to start:', err);
+  process.exit(1);
+});
