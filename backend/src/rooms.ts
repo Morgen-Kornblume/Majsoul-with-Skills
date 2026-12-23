@@ -1228,8 +1228,11 @@ export class RoomManager {
     switch (o.type) {
       case 'discard':
         return typeof o.tile === 'string' ? { type: 'discard', tile: o.tile, riichi: Boolean(o.riichi) } : null;
-      case 'tsumo':
-        return { type: 'tsumo' };
+      case 'tsumo': {
+        const action: Extract<GameAction, { type: 'tsumo' }> = { type: 'tsumo' };
+        if (Number.isInteger(o.winCandidate)) action.winCandidate = Number(o.winCandidate);
+        return action;
+      }
       case 'ankan':
         return Number.isInteger(o.kind) ? { type: 'ankan', kind: Number(o.kind) } : null;
       case 'kakan':
@@ -1238,8 +1241,12 @@ export class RoomManager {
         return { type: 'kita' };
       case 'kyushu':
         return { type: 'kyushu' };
-      case 'call':
-        return typeof o.optionId === 'string' ? { type: 'call', optionId: o.optionId } : null;
+      case 'call': {
+        if (typeof o.optionId !== 'string') return null;
+        const action: Extract<GameAction, { type: 'call' }> = { type: 'call', optionId: o.optionId };
+        if (Number.isInteger(o.winCandidate)) action.winCandidate = Number(o.winCandidate);
+        return action;
+      }
       case 'pass':
         return { type: 'pass' };
       case 'placeWall':

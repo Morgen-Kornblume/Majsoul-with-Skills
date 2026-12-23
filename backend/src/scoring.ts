@@ -2,9 +2,11 @@ import type {
   GameRules,
   Meld,
   Payment,
+  ScoreGroup,
   ScoreResult,
   SkillId,
   Tile,
+  WinCandidate,
   YakuItem,
   YakumanItem,
 } from './types';
@@ -27,6 +29,7 @@ import {
   kindOf,
   nextDoraKind,
   suitOf,
+  tileCode,
   windName,
 } from './tiles';
 import {
@@ -133,6 +136,7 @@ function finalizeResult(
   yaku: YakuItem[],
   yakuman: YakumanItem[],
   fu: number,
+  groups?: ScoreGroup[],
 ): ScoreResult {
   const constants = ruleConstants(ctx.rules);
   const winnerSeat = ctx.winnerSeat;
@@ -262,6 +266,7 @@ function finalizeResult(
 
   return {
     valid: true,
+    groups,
     han: yakumanUnits > 0 ? 0 : han,
     fu: yakumanUnits > 0 ? 0 : fu,
     yaku: yakumanUnits > 0 ? [] : yaku,
@@ -278,8 +283,8 @@ function finalizeResult(
   };
 }
 
-function yakumanScore(ctx: ScoreContext, yakuman: YakumanItem[]): ScoreResult {
-  return finalizeResult(ctx, [], yakuman, 0);
+function yakumanScore(ctx: ScoreContext, yakuman: YakumanItem[], groups?: ScoreGroup[]): ScoreResult {
+  return finalizeResult(ctx, [], yakuman, 0, groups);
 }
 
 function seatWindKind(ctx: ScoreContext): number {
@@ -326,7 +331,9 @@ function firstTurnYakuman(ctx: ScoreContext): YakumanItem[] {
 function doraYaku(ctx: ScoreContext): YakuItem[] {
   const constants = ruleConstants(ctx.rules);
   const sanma = constants.sanma;
-  const allPhysical: Tile[] = [...ctx.concealedWithWin];
+  // Use logical tiles for hand wildcards so a substituted wildcard becoming a dora tile counts as dora.
+  // Non-wildcard tiles keep their physical red-five codes; kan melds use their actual physical tiles.
+  const allPhysical: Tile[] = [...logicalHand(ctx)];
   for (const m of ctx.melds) allPhysical.push(...(m.actualTiles ?? m.tiles));
   allPhysical.push(...ctx.kita);
 
@@ -418,6 +425,24 @@ function setAllTilesGreen(s: EvalSet): boolean {
     return [s.kind, s.kind + 1, s.kind + 2].every((k) => GREEN_KINDS.has(k));
   }
   return GREEN_KINDS.has(s.kind);
+}
+
+function buildGroups(sets: EvalSet[], pairKind: number): ScoreGroup[] {
+  const groups: ScoreGroup[] = [];
+  for (const s of sets) {
+    if (s.type === 'sequence') {
+      groups.push({ type: 'sequence', tiles: [tileCode(s.kind), tileCode(s.kind + 1), tileCode(s.kind + 2)] });
+    } else if (s.type === 'triplet') {
+      groups.push({ type: 'triplet', tiles: [tileCode(s.kind), tileCode(s.kind), tileCode(s.kind)] });
+    } else {
+      groups.push({
+        type: 'kan',
+        tiles: [tileCode(s.kind), tileCode(s.kind), tileCode(s.kind), tileCode(s.kind)],
+      });
+    }
+  }
+  groups.push({ type: 'pair', tiles: [tileCode(pairKind), tileCode(pairKind)] });
+  return groups;
 }
 
 function evaluateStandardVariant(
@@ -518,7 +543,8 @@ function evaluateStandardVariant(
     }
   }
 
-  if (yakuman.length > 0) return yakumanScore(ctx, yakuman);
+  const groups = buildGroups(sets, pairKind);
+  if (yakuman.length > 0) return yakumanScore(ctx, yakuman, groups);
 
   // ---------- Regular yaku ----------
   const yaku: YakuItem[] = commonYaku(ctx, closed);
@@ -631,7 +657,7 @@ function evaluateStandardVariant(
   const realYakuCount = yaku.length;
   if (realYakuCount === 0) return null;
   const allYaku = [...yaku, ...doraYaku(ctx)];
-  return finalizeResult(ctx, allYaku, [], fu);
+  return finalizeResult(ctx, allYaku, [], fu, groups);
 }
 
 function evaluateChiitoi(ctx: ScoreContext): ScoreResult | null {
@@ -640,10 +666,11 @@ function evaluateChiitoi(ctx: ScoreContext): ScoreResult | null {
   const closed = ctx.melds.length === 0;
   const pairKinds: number[] = [];
   for (let k = 0; k < 34; k++) if (counts[k] === 2) pairKinds.push(k);
+  const groups: ScoreGroup[] = pairKinds.map((k) => ({ type: 'pair', tiles: [tileCode(k), tileCode(k)] }));
 
   const yakuman: YakumanItem[] = firstTurnYakuman(ctx);
   if (pairKinds.every(isHonor)) yakuman.push({ name: '字一色', yakuman: 1 });
-  if (yakuman.length > 0) return yakumanScore(ctx, yakuman);
+  if (yakuman.length > 0) return yakumanScore(ctx, yakuman, groups);
 
   const yaku = commonYaku(ctx, closed);
   yaku.push({ name: '七对子', han: 2 });
@@ -663,7 +690,7 @@ function evaluateChiitoi(ctx: ScoreContext): ScoreResult | null {
 
   if (yaku.length === 0) return null;
   const allYaku = [...yaku, ...doraYaku(ctx)];
-  return finalizeResult(ctx, allYaku, [], 25);
+  return finalizeResult(ctx, allYaku, [], 25, groups);
 }
 
 function evaluateKokushi(ctx: ScoreContext): ScoreResult | null {
@@ -676,7 +703,7 @@ function evaluateKokushi(ctx: ScoreContext): ScoreResult | null {
     thirteen ? { name: '国士无双十三面', yakuman: 2 } : { name: '国士无双', yakuman: 1 },
     ...firstTurnYakuman(ctx),
   ];
-  return yakumanScore(ctx, yakuman);
+  return yakumanScore(ctx, yakuman, [{ type: 'kokushi', tiles: [...logicalHand(ctx)] }]);
 }
 
 function compareScore(a: ScoreResult, b: ScoreResult): number {
@@ -712,23 +739,46 @@ function scoreHandCore(ctx: ScoreContext): ScoreResult {
   return best ?? invalidResult();
 }
 
-export function scoreHand(ctx: ScoreContext): ScoreResult {
+export function scoreHandCandidates(ctx: ScoreContext): WinCandidate[] {
   if (ctx.skill === 'blank' || ctx.skill === 'zhong') {
-    let best: ScoreResult | null = null;
+    const out: WinCandidate[] = [];
     for (const a of wildcardAssignments(ctx.concealedWithWin, ctx.winTile, ctx.skill)) {
       const sub: ScoreContext = { ...ctx, logicalConcealed: a.logical, logicalWinTile: a.logicalWinTile };
-      const r = scoreHandCore(sub);
-      if (!r.valid) continue;
-      if (!best || compareScore(r, best) > 0) {
-        best = r;
-        const note = wildcardNote(ctx.concealedWithWin, a.logical, ctx.skill);
-        if (note) best.skillNote = note;
-        else delete best.skillNote;
-      }
+      const score = scoreHandCore(sub);
+      if (!score.valid) continue;
+      const note = wildcardNote(ctx.concealedWithWin, a.logical, ctx.skill);
+      if (note) score.skillNote = note;
+      else delete score.skillNote;
+      out.push({
+        id: 0,
+        score,
+        logicalHand: [...a.logical],
+        logicalWinTile: a.logicalWinTile,
+        note,
+      });
     }
-    return best ?? invalidResult();
+    out.sort((a, b) => compareScore(b.score, a.score));
+    out.forEach((c, i) => {
+      c.id = i;
+    });
+    return out;
   }
-  return scoreHandCore(ctx);
+  const score = scoreHandCore(ctx);
+  if (!score.valid) return [];
+  return [
+    {
+      id: 0,
+      score,
+      logicalHand: [...logicalHand(ctx)],
+      logicalWinTile: logicalWin(ctx),
+      note: score.skillNote,
+    },
+  ];
+}
+
+export function scoreHand(ctx: ScoreContext): ScoreResult {
+  const candidates = scoreHandCandidates(ctx);
+  return candidates[0]?.score ?? invalidResult();
 }
 
 export function describeScore(score: ScoreResult): string {

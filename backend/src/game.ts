@@ -12,6 +12,7 @@ import type {
   SkillPromptTile,
   SkillPromptView,
   Tile,
+  WinCandidate,
 } from './types';
 import { SKILL_IDS, ruleConstants } from './types';
 import {
@@ -41,6 +42,7 @@ import {
   describeScore,
   isKokushi,
   scoreHand,
+  scoreHandCandidates,
   scoreNagashiMangan,
   type ScoreContext,
 } from './scoring';
@@ -109,6 +111,7 @@ export interface WinnerInfo {
   tsumo: boolean;
   score: ScoreResult;
   hand: Tile[];
+  logicalHand?: Tile[];
   melds: Meld[];
   kita: Tile[];
 }
@@ -223,12 +226,12 @@ export interface RoundState {
 
 export type GameAction =
   | { type: 'discard'; tile: Tile; riichi?: boolean }
-  | { type: 'tsumo' }
+  | { type: 'tsumo'; winCandidate?: number }
   | { type: 'ankan'; kind: number }
   | { type: 'kakan'; kind: number }
   | { type: 'kita' }
   | { type: 'kyushu' }
-  | { type: 'call'; optionId: string }
+  | { type: 'call'; optionId: string; winCandidate?: number }
   | { type: 'pass' }
   | { type: 'placeWall'; tile: Tile }
   | { type: 'skillChoice'; promptId: string; choice?: string; tiles?: Tile[] }
@@ -246,6 +249,7 @@ export interface AvailableActions {
   canDiscard: boolean;
   canTsumo: boolean;
   tsumoPreview?: ScoreResult;
+  tsumoWinCandidates?: WinCandidate[];
   canRiichi: boolean;
   riichiDiscardKinds: number[];
   canKyushu: boolean;
@@ -727,7 +731,7 @@ export class MahjongGame {
       case 'discard':
         return this.doDiscard(seat, action.tile, Boolean(action.riichi));
       case 'tsumo':
-        return this.doTsumo(seat);
+        return this.doTsumo(seat, action.winCandidate);
       case 'ankan':
         return this.declareAnkan(seat, action.kind);
       case 'kakan':
@@ -778,14 +782,16 @@ export class MahjongGame {
 
     let canTsumo = false;
     let tsumoPreview: ScoreResult | undefined;
+    let tsumoWinCandidates: WinCandidate[] | undefined;
     let winMethod: 'tsumo' | 'ron' | null = null;
     if (drawn && !p.skillState.blockTsumo) {
       const absorbRon = drawn.fromRiverSeat != null && drawn.fromRiverSeat !== seat;
       const ctx = absorbRon ? this.buildAbsorbRonContext(seat, drawn) : this.buildTsumoContext(seat, drawn);
-      const s = scoreHand(ctx);
-      if (s.valid) {
+      const candidates = scoreHandCandidates(ctx);
+      if (candidates.length > 0) {
         canTsumo = true;
-        tsumoPreview = s;
+        tsumoWinCandidates = candidates;
+        tsumoPreview = candidates[0].score;
         winMethod = absorbRon ? 'ron' : 'tsumo';
       }
     }
@@ -855,6 +861,7 @@ export class MahjongGame {
       canDiscard: true,
       canTsumo,
       tsumoPreview,
+      tsumoWinCandidates,
       canRiichi,
       riichiDiscardKinds,
       canKyushu,
@@ -1092,7 +1099,7 @@ export class MahjongGame {
     });
   }
 
-  private evaluateRonOption(
+  private evaluateRonCandidates(
     seat: number,
     tile: Tile,
     opts: {
@@ -1103,7 +1110,7 @@ export class MahjongGame {
       onlyKokushi?: boolean;
       uraOverride?: Tile[];
     },
-  ): ScoreResult | null {
+  ): WinCandidate[] | null {
     const r = this.round!;
     const p = r.players[seat];
     if (p.riichiFuriten || p.tempFuriten) return null;
@@ -1119,10 +1126,24 @@ export class MahjongGame {
       ippatsu: opts.ippatsu ?? p.ippatsu,
       uraOverride: opts.uraOverride,
     });
-    const score = scoreHand(ctx);
-    if (!score.valid) return null;
-    if (opts.onlyKokushi && !isKokushi(score)) return null;
-    return score;
+    let candidates = scoreHandCandidates(ctx);
+    if (opts.onlyKokushi) candidates = candidates.filter((c) => isKokushi(c.score));
+    return candidates.length > 0 ? candidates : null;
+  }
+
+  private evaluateRonOption(
+    seat: number,
+    tile: Tile,
+    opts: {
+      from: number;
+      houtei: boolean;
+      chankan: boolean;
+      ippatsu?: boolean;
+      onlyKokushi?: boolean;
+      uraOverride?: Tile[];
+    },
+  ): ScoreResult | null {
+    return this.evaluateRonCandidates(seat, tile, opts)?.[0]?.score ?? null;
   }
 
   // ------------------------------------------------------------------
@@ -1462,12 +1483,20 @@ export class MahjongGame {
       const p = r.players[seat];
       const opts: CallOption[] = [];
 
-      const ron = this.evaluateRonOption(seat, tile, {
+      const ronCandidates = this.evaluateRonCandidates(seat, tile, {
         from: discarder,
         houtei: r.lastDiscardHoutei,
         chankan: false,
       });
-      if (ron) opts.push({ id: 'ron', type: 'ron', tile, preview: ron });
+      if (ronCandidates) {
+        opts.push({
+          id: 'ron',
+          type: 'ron',
+          tile,
+          preview: ronCandidates[0].score,
+          winCandidates: ronCandidates,
+        });
+      }
 
       const canPon = countKind(p.concealed, k) >= 2;
       const canKan = countKind(p.concealed, k) >= 3 && this.canUseKanResource();
@@ -1500,7 +1529,10 @@ export class MahjongGame {
     return options;
   }
 
-  private respondCall(seat: number, action: { type: 'call'; optionId: string } | { type: 'pass' }): ActResult {
+  private respondCall(
+    seat: number,
+    action: { type: 'call'; optionId: string; winCandidate?: number } | { type: 'pass' },
+  ): ActResult {
     const r = this.round!;
     const pending = r.pending;
     if (!pending) return { ok: false, error: '当前没有需要回应的操作' };
@@ -1512,6 +1544,14 @@ export class MahjongGame {
     if (action.type === 'call') {
       const found = opts.find((o) => o.id === action.optionId);
       if (!found) return { ok: false, error: '无效的鸣牌选项' };
+      if (found.type === 'ron' && action.winCandidate !== undefined) {
+        const list = found.winCandidates ?? [];
+        if (!Number.isInteger(action.winCandidate) || action.winCandidate < 0 || action.winCandidate >= Math.max(1, list.length)) {
+          return { ok: false, error: '无效的和牌方案' };
+        }
+        pending.winCandidateSelections = pending.winCandidateSelections ?? {};
+        pending.winCandidateSelections[seat] = action.winCandidate;
+      }
       pending.responses[seat] = found.id;
     } else {
       pending.responses[seat] = 'pass';
@@ -1558,7 +1598,16 @@ export class MahjongGame {
         if (window.riichiDeclaration) this.cancelRiichiOnDeclarationRon(window.from);
         const via: RonVia = 'discard';
         this.settleRonWins(
-          ronChosen.map((c) => ({ seat: c.seat, tile: window.tile, score: c.option.preview! })),
+          ronChosen.map((c) => {
+            const candidateIndex = window.winCandidateSelections?.[c.seat] ?? 0;
+            const candidate = c.option.winCandidates?.[candidateIndex] ?? c.option.winCandidates?.[0];
+            return {
+              seat: c.seat,
+              tile: window.tile,
+              score: candidate?.score ?? c.option.preview!,
+              logicalHand: candidate?.logicalHand,
+            };
+          }),
           window.from,
           via,
         );
@@ -1589,7 +1638,16 @@ export class MahjongGame {
       window.kind === 'kakan' ? 'chankan' : window.kind === 'kita' ? 'robbing-kita' : 'robbing-ankan';
     if (ronChosen.length > 0) {
       this.settleRonWins(
-        ronChosen.map((c) => ({ seat: c.seat, tile: window.tile, score: c.option.preview! })),
+        ronChosen.map((c) => {
+          const candidateIndex = window.winCandidateSelections?.[c.seat] ?? 0;
+          const candidate = c.option.winCandidates?.[candidateIndex] ?? c.option.winCandidates?.[0];
+          return {
+            seat: c.seat,
+            tile: window.tile,
+            score: candidate?.score ?? c.option.preview!,
+            logicalHand: candidate?.logicalHand,
+          };
+        }),
         window.from,
         via,
       );
@@ -2256,20 +2314,25 @@ export class MahjongGame {
   // Tsumo / wins
   // ------------------------------------------------------------------
 
-  private doTsumo(seat: number): ActResult {
+  private doTsumo(seat: number, winCandidate = 0): ActResult {
     const r = this.round!;
     const p = r.players[seat];
     if (!r.drawn) return { ok: false, error: '当前不能自摸' };
     if (p.skillState.blockTsumo) return { ok: false, error: '礼尚往来换牌后本次不能自摸' };
     const absorbRon = r.drawn.fromRiverSeat != null && r.drawn.fromRiverSeat !== seat;
     const ctx = absorbRon ? this.buildAbsorbRonContext(seat, r.drawn) : this.buildTsumoContext(seat, r.drawn);
-    const score = scoreHand(ctx);
-    if (!score.valid) return { ok: false, error: score.error ?? '无役，不能和牌' };
+    const candidates = scoreHandCandidates(ctx);
+    if (candidates.length === 0) return { ok: false, error: '无役，不能和牌' };
+    const candidate =
+      Number.isInteger(winCandidate) && winCandidate >= 0 && winCandidate < candidates.length
+        ? candidates[winCandidate]
+        : candidates[0];
+    const score = candidate.score;
     if (absorbRon) {
       const source = r.drawn.fromRiverSeat!;
       this.pushLog(`${this.seatLabel(seat)} 从 ${this.seatLabel(source)} 的牌河吸取并荣和`);
       this.settleRonWins(
-        [{ seat, tile: r.drawn.tile, score, tileInHand: true }],
+        [{ seat, tile: r.drawn.tile, score, tileInHand: true, logicalHand: candidate.logicalHand }],
         source,
         'absorb',
       );
@@ -2300,6 +2363,7 @@ export class MahjongGame {
       tsumo: true,
       score,
       hand: sortTiles(p.concealed),
+      logicalHand: candidate.logicalHand,
       melds: p.melds.map((m) => ({ ...m, tiles: [...m.tiles] })),
       kita: [...p.kita],
     };
@@ -2352,7 +2416,7 @@ export class MahjongGame {
   }
 
   private settleRonWins(
-    wins: { seat: number; tile: Tile; score: ScoreResult; tileInHand?: boolean }[],
+    wins: { seat: number; tile: Tile; score: ScoreResult; tileInHand?: boolean; logicalHand?: Tile[] }[],
     loserSeat: number,
     via: RonVia,
   ): void {
@@ -2379,6 +2443,7 @@ export class MahjongGame {
         tsumo: false,
         score: w.score,
         hand: sortTiles(w.tileInHand ? p.concealed : [...p.concealed, w.tile]),
+        logicalHand: w.logicalHand,
         melds: p.melds.map((m) => ({ ...m, tiles: [...m.tiles] })),
         kita: [...p.kita],
       });
@@ -2720,7 +2785,7 @@ export class MahjongGame {
     const options: Record<number, CallOption[]> = {};
     for (let offset = 1; offset < n; offset++) {
       const seat = (from + offset) % n;
-      const score = this.evaluateRonOption(seat, tile, {
+      const candidates = this.evaluateRonCandidates(seat, tile, {
         from,
         houtei: false,
         chankan: kind === 'kakan' || kind === 'ankan',
@@ -2728,8 +2793,10 @@ export class MahjongGame {
         ippatsu: kind === 'kakan' ? undefined : false,
         onlyKokushi: kind === 'ankan',
       });
-      if (score) {
-        options[seat] = [{ id: 'ron', type: 'ron', tile, preview: score }];
+      if (candidates) {
+        options[seat] = [
+          { id: 'ron', type: 'ron', tile, preview: candidates[0].score, winCandidates: candidates },
+        ];
       }
     }
     return options;

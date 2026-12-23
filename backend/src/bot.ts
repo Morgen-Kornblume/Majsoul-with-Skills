@@ -262,7 +262,7 @@ function chooseCall(game: MahjongGame, seat: number, actions: AvailableActions):
   const p = r.players[seat];
   const calls = actions.calls;
   const ron = calls.find((c) => c.type === 'ron');
-  if (ron) return { type: 'call', optionId: ron.id };
+  if (ron) return { type: 'call', optionId: ron.id, winCandidate: 0 };
 
   const sanma = game.constants.sanma;
   const seatWind = (seat - game.dealer + game.playerCount) % game.playerCount;
@@ -393,7 +393,7 @@ export function chooseBotAction(game: MahjongGame, seat: number): GameAction {
     return chooseCall(game, seat, actions);
   }
 
-  if (actions.canTsumo) return { type: 'tsumo' };
+  if (actions.canTsumo) return { type: 'tsumo', winCandidate: 0 };
 
   if (actions.canPlaceWall) {
     if (p.riichi && r.drawn) return { type: 'placeWall', tile: r.drawn.tile };

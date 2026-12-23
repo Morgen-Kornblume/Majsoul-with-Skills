@@ -9,6 +9,7 @@ import type {
   RoundView,
   RoomView,
   ScoreResult,
+  WinCandidate,
 } from '../types';
 import { SKILL_NAMES } from '../types';
 import { emitAck } from '../socket';
@@ -305,6 +306,12 @@ export default function GameTable({ game, room, connected, onError, onLeave }: G
   const [riichiMode, setRiichiMode] = useState(false);
   const [placeMode, setPlaceMode] = useState(false);
   const [promptPicked, setPromptPicked] = useState<number[]>([]);
+  const [winPreview, setWinPreview] = useState<{
+    mode: 'tsumo' | 'call';
+    option?: CallOption;
+    candidates: WinCandidate[];
+    selected: number;
+  } | null>(null);
   const [showLogs, setShowLogs] = useState(false);
   const autoSentRef = useRef('');
   const clockSkewRef = useRef(0);
@@ -325,6 +332,7 @@ export default function GameTable({ game, room, connected, onError, onLeave }: G
   useEffect(() => {
     setRiichiMode(false);
     setPlaceMode(false);
+    setWinPreview(null);
   }, [game.version]);
 
   useEffect(() => {
@@ -471,6 +479,44 @@ export default function GameTable({ game, room, connected, onError, onLeave }: G
     void sendAction({ type: 'skillChoice', promptId: game.prompt.id, tiles: chosen });
   };
 
+  const needsWinPreview = (candidates: WinCandidate[] | undefined): boolean => {
+    if (!candidates || candidates.length === 0) return false;
+    return candidates.length > 1 || candidates.some((c) => Boolean(c.note || c.score.skillNote));
+  };
+
+  const openTsumoWin = () => {
+    const candidates = actions.tsumoWinCandidates ?? [];
+    if (!needsWinPreview(candidates)) {
+      void sendAction({ type: 'tsumo' });
+      return;
+    }
+    const sorted = [...candidates].sort((a, b) => b.score.total - a.score.total);
+    setWinPreview({ mode: 'tsumo', candidates: sorted, selected: 0 });
+  };
+
+  const openCallWin = (opt: CallOption) => {
+    const candidates = opt.winCandidates ?? [];
+    if (!needsWinPreview(candidates)) {
+      void sendAction({ type: 'call', optionId: opt.id });
+      return;
+    }
+    const sorted = [...candidates].sort((a, b) => b.score.total - a.score.total);
+    setWinPreview({ mode: 'call', option: opt, candidates: sorted, selected: 0 });
+  };
+
+  const confirmWinPreview = () => {
+    if (!winPreview) return;
+    const chosen = winPreview.candidates[winPreview.selected];
+    const candidateId = chosen?.id ?? winPreview.selected;
+    const preview = winPreview;
+    setWinPreview(null);
+    if (preview.mode === 'tsumo') {
+      void sendAction({ type: 'tsumo', winCandidate: candidateId });
+    } else if (preview.option) {
+      void sendAction({ type: 'call', optionId: preview.option.id, winCandidate: candidateId });
+    }
+  };
+
   const renderCallButton = (opt: CallOption, index: number) => {
     const labelByType: Record<CallOption['type'], string> = {
       ron: '荣和',
@@ -492,7 +538,7 @@ export default function GameTable({ game, room, connected, onError, onLeave }: G
         type="button"
         className={`action-btn ${cls}`}
         disabled={busy}
-        onClick={() => void sendAction({ type: 'call', optionId: opt.id })}
+        onClick={() => (opt.type === 'ron' ? openCallWin(opt) : void sendAction({ type: 'call', optionId: opt.id }))}
       >
         <span>{labelByType[opt.type]}</span>
         <small>{sub}</small>
@@ -662,7 +708,7 @@ export default function GameTable({ game, room, connected, onError, onLeave }: G
                       type="button"
                       className="action-btn tsumo"
                       disabled={busy}
-                      onClick={() => void sendAction({ type: 'tsumo' })}
+                      onClick={openTsumoWin}
                     >
                       <span>{actions.winMethod === 'ron' ? '荣和' : '自摸'}</span>
                       <small>
@@ -812,6 +858,84 @@ export default function GameTable({ game, room, connected, onError, onLeave }: G
           </aside>
         )}
       </div>
+
+      {winPreview && (
+        <div className="skill-prompt-layer win-preview-layer">
+          <div className="skill-prompt-card win-preview-card">
+            <div className="panel-kicker">WIN PREVIEW · 按得点从高到低</div>
+            <h3>选择本局和牌方案</h3>
+            {winPreview.candidates.map((cand, idx) => {
+              const s = cand.score;
+              const winIdx = cand.logicalHand.lastIndexOf(cand.logicalWinTile);
+              return (
+                <button
+                  key={`${cand.id}-${idx}`}
+                  type="button"
+                  className={`win-candidate ${winPreview.selected === idx ? 'selected' : ''}`}
+                  onClick={() => setWinPreview({ ...winPreview, selected: idx })}
+                >
+                  <div className="win-candidate-head">
+                    <span className="win-candidate-rank">#{idx + 1}</span>
+                    <span className="win-candidate-note">{cand.note ?? s.skillNote ?? '常规和牌'}</span>
+                    <strong className="win-candidate-points">{formatPoints(s.total)} 点</strong>
+                  </div>
+                  <div className="win-candidate-meta">
+                    {s.yakuman.length > 0
+                      ? s.yakuman.map((y, i) => (
+                          <span key={i} className="score-chip yakuman">
+                            {y.name}
+                            {y.yakuman > 1 ? ` ×${y.yakuman}` : ''}
+                          </span>
+                        ))
+                      : s.yaku.map((y, i) => (
+                          <span key={i} className={`score-chip ${y.name.includes('宝牌') ? 'dora' : ''}`}>
+                            {y.name} <b>+{y.han}</b>
+                          </span>
+                        ))}
+                    <span className="win-candidate-summary">
+                      {s.yakuman.length > 0
+                        ? s.limitLabel
+                        : `${s.han}番 ${s.fu}符${s.limitLabel ? ` · ${s.limitLabel}` : ''}`}
+                      {' · '}
+                      {s.pointsLabel}
+                    </span>
+                  </div>
+                  <div className="win-candidate-hand" aria-label="替代后的和牌手牌">
+                    {cand.logicalHand.map((t, i) => (
+                      <Tile
+                        key={`${t}-${i}`}
+                        tile={t}
+                        size="sm"
+                        highlighted={i === winIdx}
+                        className={i === winIdx ? 'winning-tile' : ''}
+                      />
+                    ))}
+                  </div>
+                  {s.groups && s.groups.length > 0 && (
+                    <div className="win-candidate-groups">
+                      {s.groups.map((g, gi) => (
+                        <span key={gi} className={`win-group win-group-${g.type}`}>
+                          {g.tiles.map((t, ti) => (
+                            <Tile key={`${t}-${ti}`} tile={t} size="xs" />
+                          ))}
+                        </span>
+                      ))}
+                    </div>
+                  )}
+                </button>
+              );
+            })}
+            <div className="win-preview-actions">
+              <button type="button" className="primary-btn" disabled={busy} onClick={confirmWinPreview}>
+                按此方案和牌
+              </button>
+              <button type="button" className="ghost-btn" disabled={busy} onClick={() => setWinPreview(null)}>
+                取消
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {!spectating && game.prompt && (
         <div className="skill-prompt-layer">

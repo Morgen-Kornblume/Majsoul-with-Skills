@@ -221,6 +221,11 @@ ADMIN_PASSWORD=<随机强密码，兼容 8–72 位>
 - **公开与私有信息**：玩家技能、铁索连环所选幺九公开显示；多多益善的复制选择、礼尚往来的送还牌、倒反天罡暗置入牌山的牌、瞒天过海假暗杠内容等按技能口径隐藏或仅在结算时揭示。
 - **交互**：发牌后选择、摸牌后选择、弃牌通过后选择、立直后揭示、荒牌前选择、荣和结算前选择等都会通过统一技能选择面板弹出；人类超时按安全默认处理（可选技能默认不发动，必选技能取默认项），断线重连可恢复界面。
 - **电脑 AI**：能发动技能就发动——可选确认一律选择发动；扭转乾坤默认顺时针；瞒天过海优先藏 2 张；窥里知命命中即和；礼尚往来被送牌时默认原样还回；同时会按规则完成复制选牌、铁索选择、暗置入牌山等选择。
+- **赖子（一张白纸 / 天下归中）与和牌预览**：
+  - 每次可和牌时枚举所有合法替代方案与和牌组合，按得点从高到低排序；和牌牌型、役种、符数、得点与替代后的手牌 / 分组均可用 `scoreHandCandidates` 获得。
+  - 含赖子替代的荣和 / 自摸点击“和”时，前端会弹出和牌方案预览：展示每张白 / 中实际变成什么牌、替代后的完整手牌、分组拆解、役种与预计得点；多种方案可选择一种确认和牌。
+  - 宝牌与里宝牌按替代后的逻辑牌面统计：癞子变成宝牌牌时也计入宝牌数量；非癞子实体牌（如赤五）保留实体属性与赤宝牌计数。
+  - AI 始终选择排序第一、即预计得点最大的和牌方案（`winCandidate: 0`）。
 - **牌谱与回放**：`matches.skill_mode` 保存技能模式标记，回放快照记录各玩家技能、公开的铁索选择与揭示后的假暗杠实牌；旧数据库启动时会自动补齐 `skill_mode` 列。
 - 说明：此为技能测试模式；技能文档与雀魂原版规则冲突或未定细节按本仓库实现口径落地（例如立直宣言牌被鸣时立直仍成立但窥里知命仅在宣言牌通过后触发）。
 
@@ -301,7 +306,7 @@ backend/                      TypeScript 后端（Node 24 + Express + Socket.IO 
     view.ts                   按座位 / 观战生成脱敏视图；生成回放用全信息快照
     rooms.ts                  房间、大厅、密码、观战、一键加入、思考计时、计时器、机器人驱动、断线重连、牌谱采集
     server.ts / index.ts      REST + Socket.IO 入口（含 token 鉴权中间件）
-  test/                       98 项 Vitest 测试（含真实 MySQL 集成测试与技能模式测试）
+  test/                       100 项 Vitest 测试（含真实 MySQL 集成测试与技能模式测试）
   Dockerfile                  多阶段构建（node:24-alpine）
 
 frontend/                     React 18 + Vite + TypeScript 纯静态网页
@@ -321,7 +326,7 @@ frontend/                     React 18 + Vite + TypeScript 纯静态网页
   Dockerfile                  多阶段构建（node:24-alpine → nginx:1.27-alpine）
 
 SECURITY.md                  私有部署安全清单、已实现措施与已知边界
-.github/workflows/ci.yml     CI：typecheck + 98 项后端测试 + 前后端构建
+.github/workflows/ci.yml     CI：typecheck + 100 项后端测试 + 前后端构建
 
 docker-compose.yml            db（mysql:8）+ backend + frontend，健康检查与依赖编排
 ```
@@ -355,7 +360,7 @@ npm run dev:frontend
 ```bash
 docker compose up -d db    # 集成测试需要 MySQL 测试实例（127.0.0.1:3307）
 # 若 root 密码不是默认值，请设置 TEST_DB_ROOT_PASSWORD；默认测试库按 127.0.0.1:3307 / root 连接
-npm test                   # 后端 98 项测试：计分 / 规则定向 / 审计修复 / 技能模式 / 对局模拟 / API / Socket.IO / 安全
+npm test                   # 后端 100 项测试：计分 / 规则定向 / 审计修复 / 技能模式 / 对局模拟 / API / Socket.IO / 安全
 npm run typecheck          # 前后端 TypeScript 类型检查
 npm run build              # 后端 tsup + 前端 tsc & vite build
 ```

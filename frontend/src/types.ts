@@ -40,8 +40,22 @@ export interface Payment {
   amount: number;
 }
 
+export interface ScoreGroup {
+  type: 'sequence' | 'triplet' | 'kan' | 'pair' | 'kokushi';
+  tiles: Tile[];
+}
+
+export interface WinCandidate {
+  id: number;
+  score: ScoreResult;
+  logicalHand: Tile[];
+  logicalWinTile: Tile;
+  note?: string;
+}
+
 export interface ScoreResult {
   valid: boolean;
+  groups?: ScoreGroup[];
   han: number;
   fu: number;
   yaku: YakuItem[];
@@ -68,6 +82,7 @@ export interface CallOption {
   tile: Tile;
   chiTiles?: Tile[];
   preview?: ScoreResult;
+  winCandidates?: WinCandidate[];
 }
 
 export interface ClientMeldView {
@@ -145,6 +160,7 @@ export interface ActionsView {
   canDiscard: boolean;
   canTsumo: boolean;
   tsumoPreview?: ScoreResult;
+  tsumoWinCandidates?: WinCandidate[];
   canRiichi: boolean;
   riichiDiscardKinds: number[];
   canKyushu: boolean;
@@ -190,6 +206,7 @@ export interface WinnerInfo {
   tsumo: boolean;
   score: ScoreResult;
   hand: Tile[];
+  logicalHand?: Tile[];
   melds: ClientMeldView[];
   kita: Tile[];
 }
@@ -462,12 +479,12 @@ export interface ReplayFrameView {
 
 export type GameAction =
   | { type: 'discard'; tile: Tile; riichi?: boolean }
-  | { type: 'tsumo' }
+  | { type: 'tsumo'; winCandidate?: number }
   | { type: 'ankan'; kind: number }
   | { type: 'kakan'; kind: number }
   | { type: 'kita' }
   | { type: 'kyushu' }
-  | { type: 'call'; optionId: string }
+  | { type: 'call'; optionId: string; winCandidate?: number }
   | { type: 'pass' }
   | { type: 'placeWall'; tile: Tile }
   | { type: 'skillChoice'; promptId: string; choice?: string; tiles?: Tile[] }

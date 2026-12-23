@@ -123,6 +123,7 @@ export interface CallOption {
   tile: Tile;
   chiTiles?: Tile[];
   preview?: ScoreResult;
+  winCandidates?: WinCandidate[];
 }
 
 export type WindowKind = 'discard' | 'kakan' | 'kita' | 'ankan';
@@ -133,6 +134,7 @@ export interface PendingWindow {
   from: number;
   options: Record<number, CallOption[]>;
   responses: Record<number, string>;
+  winCandidateSelections?: Record<number, number>;
   riichiDeclaration?: boolean;
   houtei?: boolean;
   declaration?: { kind: number; addedTile?: Tile; fakeTiles?: Tile[] };
@@ -148,6 +150,21 @@ export interface YakumanItem {
   yakuman: number;
 }
 
+export type ScoreGroupType = 'sequence' | 'triplet' | 'kan' | 'pair' | 'kokushi';
+
+export interface ScoreGroup {
+  type: ScoreGroupType;
+  tiles: Tile[];
+}
+
+export interface WinCandidate {
+  id: number;
+  score: ScoreResult;
+  logicalHand: Tile[];
+  logicalWinTile: Tile;
+  note?: string;
+}
+
 export interface Payment {
   from: number;
   amount: number;
@@ -155,6 +172,7 @@ export interface Payment {
 
 export interface ScoreResult {
   valid: boolean;
+  groups?: ScoreGroup[];
   han: number;
   fu: number;
   yaku: YakuItem[];

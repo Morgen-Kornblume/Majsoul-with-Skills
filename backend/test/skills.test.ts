@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { MahjongGame, type GameAction, type PendingPrompt } from '../src/game';
 import { chooseBotAction } from '../src/bot';
-import { scoreHand, type ScoreContext } from '../src/scoring';
+import { scoreHand, scoreHandCandidates, type ScoreContext } from '../src/scoring';
 import { getWildcardWaits } from '../src/wildcards';
 import type { GameRules, SkillId, Tile } from '../src/types';
 import { kindOf, mulberry32, sortTiles } from '../src/tiles';
@@ -292,6 +292,76 @@ describe('skill mode: assignment, wildcards, watch, chain, copy', () => {
     expect(score.valid).toBe(true);
     expect(score.skillNote).toContain('中→南');
     expect(score.yaku.map((y) => y.name)).toEqual(expect.arrayContaining(['自风牌 南']));
+  });
+
+  it('wildcard candidates: enumerates substitutions, sorts by points desc, and counts logical dora', () => {
+    const hand: Tile[] = ['C', '1m', '2m', '3m', '4m', '5m', '6m', '7p', '8p', '9p', 'E', 'E', 'S', 'S'];
+    const cands = scoreHandCandidates(
+      ctx4({
+        hand,
+        winTile: 'C',
+        skill: 'zhong',
+        winnerSeat: 0,
+        dealerSeat: 0,
+        seatWind: 0,
+        roundWind: 0,
+        riichi: true,
+      }),
+    );
+    expect(cands).toHaveLength(2);
+    expect(cands[0].note).toContain('中→东');
+    expect(cands[1].note).toContain('中→南');
+    expect(cands[0].id).toBe(0);
+    expect(cands[1].id).toBe(1);
+    expect(cands[0].score.total).toBeGreaterThan(cands[1].score.total);
+    expect(cands[0].score.groups?.some((g) => g.type === 'triplet' && g.tiles[0] === 'E')).toBe(true);
+    expect(cands[1].score.groups?.some((g) => g.type === 'triplet' && g.tiles[0] === 'S')).toBe(true);
+
+    // 一张白纸: white becomes 9s while 8s is the dora indicator, so the substituted 9s counts as dora.
+    const doraHand: Tile[] = ['P', '7s', '8s', '1m', '2m', '3m', '1p', '2p', '3p', '4p', '5p', '6p', '9p', '9p'];
+    const doraScore = scoreHand(
+      ctx4({ hand: doraHand, winTile: '6p', skill: 'blank', doraIndicators: ['8s'] }),
+    );
+    expect(doraScore.valid).toBe(true);
+    expect(doraScore.skillNote).toContain('白→9索');
+    expect(doraScore.yaku.find((y) => y.name === '宝牌')?.han).toBe(1);
+  });
+
+  it('wildcard ron: preview candidates sorted by points, allow choosing one, and AI picks the highest', () => {
+    const setup = () => {
+      const g = makeGame(R4, ['zhong', null, null, null], 205);
+      rig(
+        g,
+        [
+          ['1m', '2m', '3m', '4m', '5m', '6m', '7p', '8p', '9p', 'E', 'E', 'S', 'S'],
+          SAFE13,
+          SAFE13,
+          ['C', '2p', '4p', '6p', '8p', '2s', '4s', '6s', '8s', '1p', '3p', '5p', '7p', '9p'],
+        ],
+        { dealer: 0, turn: 3, drawn: '9p' },
+      );
+      const r = g.round!;
+      r.players[0].riichi = true;
+      expect(g.act(3, { type: 'discard', tile: 'C' }).ok).toBe(true);
+      const ron = r.pending?.options[0]?.find((o) => o.type === 'ron');
+      expect(ron).toBeTruthy();
+      expect(ron!.winCandidates).toHaveLength(2);
+      expect(ron!.winCandidates![0].score.total).toBeGreaterThan(ron!.winCandidates![1].score.total);
+      return { g, ron: ron! };
+    };
+
+    const human = setup();
+    const lowerTotal = human.ron.winCandidates![1].score.total;
+    expect(human.g.act(0, { type: 'call', optionId: 'ron', winCandidate: 1 }).ok).toBe(true);
+    expect(human.g.round!.result?.winners[0].score.total).toBe(lowerTotal);
+    expect(human.g.round!.result?.winners[0].logicalHand).toContain('S');
+
+    const ai = setup();
+    const aiAction = chooseBotAction(ai.g, 0);
+    expect(aiAction).toMatchObject({ type: 'call', optionId: 'ron', winCandidate: 0 });
+    expect(ai.g.act(0, aiAction).ok).toBe(true);
+    expect(ai.g.round!.result?.winners[0].score.total).toBe(ai.ron.winCandidates![0].score.total);
+    expect(ai.g.round!.result?.winners[0].logicalHand).toContain('E');
   });
 
   it('守望莱茵: blocks pon/chi/kan on owner discard and marks the discard publicly', () => {

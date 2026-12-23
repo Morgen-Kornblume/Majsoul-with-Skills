@@ -5868,3 +5868,79 @@ p {
   border-color: #f1d28d;
   background: rgba(241, 210, 141, 0.18);
 }
+
+.win-preview-card {
+  width: min(760px, 95vw);
+}
+.win-candidate {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  width: 100%;
+  margin-bottom: 10px;
+  padding: 12px 14px;
+  border-radius: 12px;
+  border: 1px solid rgba(137, 190, 190, 0.25);
+  background: rgba(15, 46, 56, 0.72);
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.win-candidate:hover,
+.win-candidate.selected {
+  border-color: rgba(241, 210, 141, 0.75);
+  background: rgba(38, 64, 62, 0.9);
+}
+.win-candidate-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.win-candidate-rank {
+  font-size: 11px;
+  color: #8fb0b0;
+}
+.win-candidate-note {
+  flex: 1;
+  font-size: 13px;
+  color: #f0d9a8;
+  font-weight: 600;
+}
+.win-candidate-points {
+  font-size: 18px;
+  color: #f6dfaa;
+}
+.win-candidate-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.win-candidate-summary {
+  font-size: 11.5px;
+  color: #a9c6c6;
+}
+.win-candidate-hand,
+.win-candidate-groups {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 4px;
+}
+.win-candidate-groups {
+  gap: 8px;
+  padding-top: 4px;
+  border-top: 1px dashed rgba(137, 190, 190, 0.18);
+}
+.win-group {
+  display: inline-flex;
+  gap: 2px;
+  padding: 2px 4px;
+  border-radius: 6px;
+  background: rgba(8, 28, 36, 0.45);
+}
+.win-preview-actions {
+  display: flex;
+  gap: 10px;
+  margin-top: 12px;
+}

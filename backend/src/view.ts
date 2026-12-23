@@ -1,4 +1,4 @@
-import type { CallOption, GameRules, MeldType, RoundPhase, SkillId, SkillPromptView, Tile } from './types';
+import type { CallOption, GameRules, MeldType, RoundPhase, SkillId, SkillPromptView, Tile, WinCandidate } from './types';
 import {
   MahjongGame,
   type AvailableActions,
@@ -83,6 +83,7 @@ export interface ActionsView {
   canDiscard: boolean;
   canTsumo: boolean;
   tsumoPreview?: AvailableActions['tsumoPreview'];
+  tsumoWinCandidates?: WinCandidate[];
   canRiichi: boolean;
   riichiDiscardKinds: number[];
   canKyushu: boolean;
@@ -145,6 +146,7 @@ function toActionsView(a: AvailableActions): ActionsView {
     canDiscard: a.canDiscard,
     canTsumo: a.canTsumo,
     tsumoPreview: a.tsumoPreview,
+    tsumoWinCandidates: a.tsumoWinCandidates,
     canRiichi: a.canRiichi,
     riichiDiscardKinds: [...a.riichiDiscardKinds],
     canKyushu: a.canKyushu,

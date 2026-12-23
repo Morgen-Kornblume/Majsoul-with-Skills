@@ -37,8 +37,7 @@ export function wildcardAssignments(
     if (kindOf(physical[i]) === wildKind) wildIndices.push(i);
   }
   if (wildIndices.length === 0) {
-    const logicalWinTile = tileCode(kindOf(winTile));
-    return [{ logical: [...physical], logicalWinTile }];
+    return [{ logical: [...physical], logicalWinTile: winTile }];
   }
   const cacheKey = `${skill}|${physical.join(',')}|${winTile}`;
   const cached = assignmentCache.get(cacheKey);
@@ -71,12 +70,13 @@ export function wildcardAssignments(
       }
       const logicalWins = winIsWild
         ? [...new Set(winOptionIndices.map((j) => logical[wildIndices[j]]))]
-        : [tileCode(winKind)];
+        : [winTile];
       for (const logicalWinTile of logicalWins) {
         const key = `${logical.join(',')}|${logicalWinTile}`;
         if (seen.has(key)) continue;
         seen.add(key);
-        results.push({ logical: logical.map((t) => tileCode(kindOf(t))), logicalWinTile });
+        // Non-wildcard tiles keep their physical code (including red fives) so dora/red counting is preserved.
+        results.push({ logical: [...logical], logicalWinTile });
       }
     }
   }
