@@ -106,6 +106,7 @@ function WinnerLine({ detail, winner, via }: { detail: MatchDetail; winner: Winn
           {' · '}
           {score.pointsLabel}
         </span>
+        {score.skillNote && <span className="history-skill-note">{score.skillNote}</span>}
       </div>
     </div>
   );
@@ -207,7 +208,7 @@ export default function HistoryModal({ token, user, onClose, onError }: HistoryM
         <div className="modal-head">
           <div>
             <div className="panel-kicker">{detail ? `MATCH #${detail.id}` : 'MATCH HISTORY'}</div>
-            <h2>{detail ? `${modeShort(detail.rules)} · ${detail.finalRoundLabel}` : '牌谱记录'}</h2>
+            <h2>{detail ? `${modeShort(detail.rules)}${detail.rules.skillMode ? ' · 技能模式' : ''} · ${detail.finalRoundLabel}` : '牌谱记录'}</h2>
           </div>
           <div className="history-head-actions">
             {detail ? (
@@ -269,6 +270,7 @@ export default function HistoryModal({ token, user, onClose, onError }: HistoryM
                     <div className="history-row-main">
                       <div className="history-row-title">
                         <span className="room-mode-text">{modeShort(m.rules)}</span>
+                        {m.rules.skillMode && <span className="badge gold">技能模式</span>}
                         <span className="room-code">{m.roomCode}</span>
                         <span className="history-time">{fmtTime(m.endedAt)}</span>
                         {m.myResult && (

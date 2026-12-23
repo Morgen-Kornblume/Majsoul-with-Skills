@@ -1,4 +1,4 @@
-import type { CallOption, GameRules, MeldType, Tile } from './types';
+import type { CallOption, GameRules, MeldType, RoundPhase, SkillId, SkillPromptView, Tile } from './types';
 import {
   MahjongGame,
   type AvailableActions,
@@ -14,6 +14,7 @@ export interface ClientMeldView {
   kind: number;
   from: number;
   calledTile?: Tile;
+  actualTiles?: Tile[];
 }
 
 export interface ClientDiscardView {
@@ -22,6 +23,7 @@ export interface ClientDiscardView {
   riichi: boolean;
   called: boolean;
   calledBy?: number;
+  skillBlocked?: boolean;
 }
 
 export interface ClientPlayerView {
@@ -45,6 +47,9 @@ export interface ClientPlayerView {
   kita: Tile[];
   waits: number[] | null;
   tenpai: boolean | null;
+  skill: SkillId | null;
+  chainKind?: number | null;
+  lockedKinds?: number[] | null;
 }
 
 export interface PendingView {
@@ -68,7 +73,7 @@ export interface RoundView {
   rinshanRemaining: number;
   players: ClientPlayerView[];
   logs: string[];
-  context: 'discard' | 'calls' | 'ended';
+  context: RoundPhase;
   pending: PendingView | null;
   lastDiscard: { seat: number; tile: Tile } | null;
   roundLabel: string;
@@ -88,9 +93,11 @@ export interface ActionsView {
   waiting: boolean;
   riichiOnlyDrawn: boolean;
   waits: number[];
+  canPlaceWall: boolean;
+  winMethod: 'tsumo' | 'ron' | null;
 }
 
-export type GameStage = 'discard' | 'calls' | 'roundEnded' | 'matchEnded';
+export type GameStage = 'prompt' | 'discard' | 'calls' | 'roundEnded' | 'matchEnded';
 
 export interface GameStateView {
   gameId: string;
@@ -104,6 +111,8 @@ export interface GameStateView {
   finalResult: FinalResultView | null;
   readySeats: number[];
   myWaits: number[];
+  prompt: SkillPromptView | null;
+  promptSeat: number | null;
 }
 
 export interface ViewOptions {
@@ -126,6 +135,8 @@ function emptyActionsView(): ActionsView {
     waiting: false,
     riichiOnlyDrawn: false,
     waits: [],
+    canPlaceWall: false,
+    winMethod: null,
   };
 }
 
@@ -144,6 +155,8 @@ function toActionsView(a: AvailableActions): ActionsView {
     waiting: a.waiting,
     riichiOnlyDrawn: a.riichiOnlyDrawn,
     waits: [...a.waits],
+    canPlaceWall: a.canPlaceWall,
+    winMethod: a.winMethod ?? null,
   };
 }
 
@@ -172,6 +185,22 @@ export function serializeGame(game: MahjongGame, mySeat: number, opts: ViewOptio
   const actionsRaw = !ended && r && !spectator ? game.getActions(viewSeat) : null;
   const actions = actionsRaw ? toActionsView(actionsRaw) : emptyActionsView();
   const n = game.playerCount;
+  const promptView: SkillPromptView | null =
+    r?.prompt && !spectator && r.prompt.seat === viewSeat
+      ? {
+          id: r.prompt.id,
+          seat: r.prompt.seat,
+          skill: r.prompt.skill,
+          kind: r.prompt.kind,
+          title: r.prompt.title,
+          message: r.prompt.message,
+          choices: r.prompt.choices?.map((c) => ({ ...c })),
+          tiles: r.prompt.tiles?.map((t) => ({ ...t })),
+          selectCount: r.prompt.selectCount,
+          originalTile: r.prompt.originalTile,
+        }
+      : null;
+  const promptSeat = r?.prompt ? r.prompt.seat : null;
 
   let roundView: RoundView | null = null;
   if (r) {
@@ -228,6 +257,7 @@ export function serializeGame(game: MahjongGame, mySeat: number, opts: ViewOptio
           kind: m.kind,
           from: m.from,
           calledTile: m.calledTile,
+          actualTiles: r.phase === 'ended' && m.actualTiles ? [...m.actualTiles] : undefined,
         })),
         discards: p.discards.map((d) => ({
           tile: d.tile,
@@ -235,10 +265,19 @@ export function serializeGame(game: MahjongGame, mySeat: number, opts: ViewOptio
           riichi: d.riichi,
           called: d.called,
           calledBy: d.calledBy,
+          skillBlocked: d.skillBlocked,
         })),
         kita: [...p.kita],
         waits,
         tenpai,
+        skill: p.skill,
+        chainKind: p.skillState.chainKind ?? null,
+        lockedKinds:
+          !spectator && p.seat === viewSeat && p.skillState.lockedCounts
+            ? Object.keys(p.skillState.lockedCounts)
+                .map(Number)
+                .filter((k) => (p.skillState.lockedCounts?.[k] ?? 0) > 0)
+            : null,
       };
     });
 
@@ -284,6 +323,8 @@ export function serializeGame(game: MahjongGame, mySeat: number, opts: ViewOptio
     finalResult: game.finalResult,
     readySeats: [...game.readySeats].sort((a, b) => a - b),
     myWaits: actions.waits,
+    prompt: promptView,
+    promptSeat,
   };
 }
 
@@ -313,6 +354,10 @@ export interface ReplaySnapshotPlayer {
   kita: Tile[];
   waits: number[];
   tenpai: boolean;
+  skill?: SkillId | null;
+  chainKind?: number | null;
+  copySelection?: Tile[];
+  lockedKinds?: number[];
 }
 
 export interface ReplaySnapshotRound {
@@ -328,7 +373,7 @@ export interface ReplaySnapshotRound {
   players: ReplaySnapshotPlayer[];
   lastDiscard: { seat: number; tile: Tile } | null;
   roundLabel: string;
-  phase: 'discard' | 'calls' | 'ended';
+  phase: RoundPhase;
 }
 
 export interface ReplaySnapshot {
@@ -372,6 +417,7 @@ export function serializeReplaySnapshot(game: MahjongGame): ReplaySnapshot {
         kind: m.kind,
         from: m.from,
         calledTile: m.calledTile,
+        actualTiles: r.phase === 'ended' && m.actualTiles ? [...m.actualTiles] : undefined,
       })),
       discards: p.discards.map((d) => ({
         tile: d.tile,
@@ -379,10 +425,19 @@ export function serializeReplaySnapshot(game: MahjongGame): ReplaySnapshot {
         riichi: d.riichi,
         called: d.called,
         calledBy: d.calledBy,
+        skillBlocked: d.skillBlocked,
       })),
       kita: [...p.kita],
       waits: rev ? [...rev.waits] : [],
       tenpai: rev ? rev.tenpai : false,
+      skill: p.skill,
+      chainKind: p.skillState.chainKind ?? null,
+      copySelection: p.skillState.copySelection ? [...p.skillState.copySelection] : undefined,
+      lockedKinds: p.skillState.lockedCounts
+        ? Object.keys(p.skillState.lockedCounts)
+            .map(Number)
+            .filter((k) => (p.skillState.lockedCounts?.[k] ?? 0) > 0)
+        : undefined,
     };
   });
 

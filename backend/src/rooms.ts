@@ -465,7 +465,9 @@ export class RoomManager {
     if (pc !== 3 && pc !== 4) throw new HttpError(400, '人数只能是 3 人或 4 人');
     const len = payload.length;
     if (len !== 'east' && len !== 'south') throw new HttpError(400, '场次只能是东风战或半庄战');
-    return { playerCount: pc as PlayerCount, length: len as MatchLength };
+    const rules: GameRules = { playerCount: pc as PlayerCount, length: len as MatchLength };
+    if (payload.skillMode === true) rules.skillMode = true;
+    return rules;
   }
 
   private makeRoom(socket: Socket, payload: unknown, quickStart: boolean): Room {
@@ -1240,6 +1242,15 @@ export class RoomManager {
         return typeof o.optionId === 'string' ? { type: 'call', optionId: o.optionId } : null;
       case 'pass':
         return { type: 'pass' };
+      case 'placeWall':
+        return typeof o.tile === 'string' ? { type: 'placeWall', tile: o.tile } : null;
+      case 'skillChoice': {
+        if (typeof o.promptId !== 'string') return null;
+        const action: Extract<GameAction, { type: 'skillChoice' }> = { type: 'skillChoice', promptId: o.promptId };
+        if (typeof o.choice === 'string') action.choice = o.choice;
+        if (Array.isArray(o.tiles) && o.tiles.every((t) => typeof t === 'string')) action.tiles = o.tiles as string[];
+        return action;
+      }
       case 'ready':
         return { type: 'ready' };
       default:
@@ -1383,6 +1394,30 @@ export class RoomManager {
 
     const version = room.version;
     const botDelay = this.config.botDelayMs + Math.floor(Math.random() * Math.min(200, this.config.botDelayMs * 0.35));
+
+    if (r.phase === 'prompt') {
+      const prompt = r.prompt;
+      if (!prompt) return;
+      const seat = prompt.seat;
+      const rp = room.players[seat];
+      if (rp?.isBot) {
+        this.scheduleDecision(room, seat, botDelay, () => {
+          if (room.version !== version) return;
+          const cur = game.round;
+          if (!cur || cur.phase !== 'prompt' || !cur.prompt || cur.prompt.seat !== seat) return;
+          this.applyAction(room, seat, chooseBotAction(game, seat), 'bot');
+        });
+      } else {
+        this.scheduleDecision(room, seat, this.config.callTimeoutMs, () => {
+          if (room.version !== version) return;
+          const cur = game.round;
+          if (!cur || cur.phase !== 'prompt' || !cur.prompt || cur.prompt.seat !== seat) return;
+          const action = game.getTimeoutSkillAction(seat);
+          if (action) this.applyAction(room, seat, action, 'timeout');
+        });
+      }
+      return;
+    }
 
     if (r.phase === 'calls') {
       const pending = r.pending;

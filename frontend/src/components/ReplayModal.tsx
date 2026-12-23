@@ -12,6 +12,7 @@ import type {
 } from '../types';
 import { apiRequest } from '../socket';
 import { formatPoints, modeShort, windName } from '../lib/tiles';
+import { SKILL_NAMES } from '../types';
 import Tile from './Tile';
 
 interface ReplayModalProps {
@@ -34,6 +35,8 @@ const EVENT_LABELS: Record<string, string> = {
   kita: '拔北',
   kyushu: '九种九牌',
   ready: '准备',
+  placeWall: '暗置入牌山',
+  skillChoice: '技能选择',
   roundEnd: '本局结束',
   matchEnd: '终局',
 };
@@ -66,6 +69,7 @@ function ReplayTag({ player, active, bottom }: { player: ReplaySnapshotPlayer; a
           {player.riichi && <span className="mini-tag riichi">{player.doubleRiichi ? '两立直' : '立直'}</span>}
           {player.ippatsu && <span className="mini-tag ippatsu">一发</span>}
           {(player.tempFuriten || player.riichiFuriten) && <span className="mini-tag furiten">振听</span>}
+          {player.skill && <span className="mini-tag skill-tag">{SKILL_NAMES[player.skill] ?? player.skill}</span>}
         </div>
         <div className="tag-points">
           {formatPoints(player.points)}

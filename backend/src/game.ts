@@ -7,12 +7,17 @@ import type {
   RoundPhase,
   RuleConstants,
   ScoreResult,
+  SkillId,
+  SkillPromptChoice,
+  SkillPromptTile,
+  SkillPromptView,
   Tile,
 } from './types';
-import { ruleConstants } from './types';
+import { SKILL_IDS, ruleConstants } from './types';
 import {
   DRAGON_KINDS,
   NORTH_KIND,
+  ORPHAN_KINDS,
   WIND_KINDS,
   buildWall,
   isOrphan,
@@ -39,12 +44,25 @@ import {
   scoreNagashiMangan,
   type ScoreContext,
 } from './scoring';
+import { getWildcardWaits, type WildcardSkill } from './wildcards';
 
 export interface GamePlayerInfo {
   seat: number;
   name: string;
   isBot: boolean;
   points: number;
+  skill: SkillId | null;
+}
+
+export interface RoundPlayerSkillState {
+  used?: boolean;
+  giftUsed?: number;
+  giftLastDrawSerial?: number;
+  chainKind?: number | null;
+  lockedCounts?: Record<number, number>;
+  copySelection?: Tile[];
+  peekOffered?: boolean;
+  blockTsumo?: boolean;
 }
 
 export interface RoundPlayerState {
@@ -60,12 +78,28 @@ export interface RoundPlayerState {
   riichiFuriten: boolean;
   kuikaeForbidden: number[] | null;
   drawCount: number;
+  skill: SkillId | null;
+  skillState: RoundPlayerSkillState;
 }
 
 export interface DrawnState {
   tile: Tile;
   rinshan: boolean;
   haitei: boolean;
+  fromRiverSeat?: number | null;
+  absorb?: boolean;
+}
+
+export interface PendingPrompt extends SkillPromptView {
+  defaultChoice?: string;
+  defaultTiles?: Tile[];
+  resolve: (res: { choice?: string; tiles?: Tile[] }) => void;
+}
+
+export interface RinshanLoopState {
+  seat: number;
+  skill: 'last' | 'fa';
+  remaining: number | null;
 }
 
 export interface WinnerInfo {
@@ -89,7 +123,7 @@ export interface RevealedHand {
 }
 
 export type AbortiveReason = 'nine-terminals' | 'four-winds' | 'four-riichi' | 'four-kans';
-export type RonVia = 'discard' | 'chankan' | 'robbing-kita' | 'robbing-ankan';
+export type RonVia = 'discard' | 'chankan' | 'robbing-kita' | 'robbing-ankan' | 'gift' | 'return' | 'absorb';
 export type EndReasonCode = 'tobi' | 'agari-yame' | 'scheduled' | 'extension' | 'max-extension';
 export type PaoYaku = 'daisangen' | 'daisuushii';
 
@@ -162,6 +196,17 @@ export interface RoundState {
   /** Kan dora pairs deferred until after the rinshan discard (daiminkan / kakan). */
   pendingKanDora: number;
   pao: (PaoInfo | null)[];
+  prompt: PendingPrompt | null;
+  promptSeq: number;
+  callCount: number;
+  drawSerial: number;
+  extraCopies: Record<number, number>;
+  placeEligibleSeat: number | null;
+  rinshanLoop: RinshanLoopState | null;
+  absorbLoop: { seat: number; remaining: number } | null;
+  wallEndSkillsDone: boolean;
+  lastDiscardWasRiichiDeclaration: boolean;
+  peekRevealedUra: Tile[];
   players: RoundPlayerState[];
   turn: number;
   phase: RoundPhase;
@@ -185,6 +230,8 @@ export type GameAction =
   | { type: 'kyushu' }
   | { type: 'call'; optionId: string }
   | { type: 'pass' }
+  | { type: 'placeWall'; tile: Tile }
+  | { type: 'skillChoice'; promptId: string; choice?: string; tiles?: Tile[] }
   | { type: 'ready' };
 
 export interface ActResult {
@@ -209,6 +256,8 @@ export interface AvailableActions {
   waiting: boolean;
   riichiOnlyDrawn: boolean;
   waits: number[];
+  canPlaceWall: boolean;
+  winMethod: 'tsumo' | 'ron' | null;
 }
 
 const ABORT_NAMES: Record<AbortiveReason, string> = {
@@ -241,6 +290,8 @@ function emptyActions(seat: number): AvailableActions {
     waiting: false,
     riichiOnlyDrawn: false,
     waits: [],
+    canPlaceWall: false,
+    winMethod: null,
   };
 }
 
@@ -303,15 +354,18 @@ export class MahjongGame {
   finalResult: FinalResultView | null = null;
   readySeats = new Set<number>();
   private rng: () => number;
+  private fixedSkills?: (SkillId | null)[];
 
   constructor(
     rules: GameRules,
     players: { name: string; isBot?: boolean }[],
     rng: () => number = Math.random,
+    fixedSkills?: (SkillId | null)[],
   ) {
     this.rules = rules;
     this.constants = ruleConstants(rules);
     this.rng = rng;
+    this.fixedSkills = fixedSkills;
     if (players.length !== rules.playerCount) {
       throw new Error(`Expected ${rules.playerCount} players`);
     }
@@ -320,7 +374,21 @@ export class MahjongGame {
       name: p.name,
       isBot: Boolean(p.isBot),
       points: this.constants.startPoints,
+      skill: null,
     }));
+  }
+
+  private assignSkills(): void {
+    if (this.fixedSkills) {
+      for (const p of this.players) p.skill = this.fixedSkills[p.seat] ?? null;
+      return;
+    }
+    if (!this.rules.skillMode) {
+      for (const p of this.players) p.skill = null;
+      return;
+    }
+    const pool = shuffle([...SKILL_IDS], this.rng);
+    for (const p of this.players) p.skill = pool[p.seat] ?? null;
   }
 
   get playerCount(): 3 | 4 {
@@ -333,6 +401,7 @@ export class MahjongGame {
 
   startMatch(): void {
     for (const p of this.players) p.points = this.constants.startPoints;
+    this.assignSkills();
     this.dealer = 0;
     this.roundWind = 0;
     this.handNumber = 1;
@@ -373,6 +442,8 @@ export class MahjongGame {
         riichiFuriten: false,
         kuikaeForbidden: null,
         drawCount: 0,
+        skill: this.players[seat].skill ?? null,
+        skillState: {},
       });
     }
 
@@ -402,6 +473,17 @@ export class MahjongGame {
       doraRevealed: 0,
       pendingKanDora: 0,
       pao: new Array<PaoInfo | null>(n).fill(null),
+      prompt: null,
+      promptSeq: 0,
+      callCount: 0,
+      drawSerial: 0,
+      extraCopies: {},
+      placeEligibleSeat: null,
+      rinshanLoop: null,
+      absorbLoop: null,
+      wallEndSkillsDone: false,
+      lastDiscardWasRiichiDeclaration: false,
+      peekRevealedUra: [],
       players: rps,
       turn: this.dealer,
       phase: 'discard',
@@ -420,6 +502,7 @@ export class MahjongGame {
     this.pushLog(
       `${roundLabel(round.roundWind, round.handNumber)} 开始 · 庄家 ${this.seatLabel(this.dealer)} · ${round.honba}本场`,
     );
+    this.beginSkillSetup();
   }
 
   markReady(seat: number): ActResult {
@@ -444,6 +527,177 @@ export class MahjongGame {
   }
 
   // ------------------------------------------------------------------
+  // Skill prompts / setup
+  // ------------------------------------------------------------------
+
+  private beginSkillSetup(): void {
+    const r = this.round!;
+    const queue = r.players.filter((p) => p.skill === 'copy' || p.skill === 'chain').map((p) => p.seat);
+    if (queue.length === 0) {
+      r.phase = 'discard';
+      return;
+    }
+    r.phase = 'prompt';
+    const run = () => {
+      const seat = queue.shift();
+      if (seat === undefined) {
+        r.phase = 'discard';
+        r.turn = r.dealer;
+        return;
+      }
+      const p = r.players[seat];
+      if (p.skill === 'chain') {
+        const choices: SkillPromptChoice[] = ORPHAN_KINDS.map((k) => ({ id: `kind:${k}`, label: kindLabel(k) }));
+        this.askSkill(
+          {
+            kind: 'options',
+            seat,
+            skill: 'chain',
+            title: '铁索连环：选择本局幺九牌',
+            message: '每打出一张所选幺九牌会额外摸一张；选择公开可见',
+            choices,
+          },
+          { defaultChoice: choices[0]?.id },
+          (res) => {
+            const k = Number((res.choice ?? '').split(':')[1]);
+            p.skillState.chainKind = k;
+            this.pushLog(`${this.seatLabel(seat)} 发动铁索连环，选择 ${kindLabel(k)}`);
+            run();
+          },
+        );
+      } else if (p.skill === 'copy') {
+        const candidates = this.promptCandidates(p, false);
+        const n = this.playerCount;
+        this.askSkill(
+          {
+            kind: 'tiles',
+            seat,
+            skill: 'copy',
+            title: `多多益善：选择 ${n} 张手牌复制`,
+            message: '复制牌会洗入活牌山，原牌留在手牌；选择仅自己可见',
+            tiles: candidates,
+            selectCount: n,
+          },
+          { defaultTiles: candidates.slice(0, n).map((c) => c.tile) },
+          (res) => {
+            const chosen = res.tiles ?? [];
+            p.skillState.copySelection = [...chosen];
+            for (const t of chosen) {
+              const idx = Math.floor(this.rng() * (r.liveWall.length + 1));
+              r.liveWall.splice(idx, 0, t);
+              const k = kindOf(t);
+              r.extraCopies[k] = (r.extraCopies[k] ?? 0) + 1;
+            }
+            this.pushLog(`${this.seatLabel(seat)} 发动多多益善，复制 ${chosen.length} 张牌洗入活牌山`);
+            run();
+          },
+        );
+      } else {
+        run();
+      }
+    };
+    run();
+  }
+
+  private askSkill(
+    view: Omit<SkillPromptView, 'id'>,
+    opts: { defaultChoice?: string; defaultTiles?: Tile[] },
+    resolve: (res: { choice?: string; tiles?: Tile[] }) => void,
+  ): void {
+    const r = this.round!;
+    const id = `sp${++r.promptSeq}`;
+    r.prompt = {
+      id,
+      ...view,
+      defaultChoice: opts.defaultChoice,
+      defaultTiles: opts.defaultTiles,
+      resolve,
+    };
+    r.phase = 'prompt';
+  }
+
+  private handleSkillChoice(
+    seat: number,
+    action: Extract<GameAction, { type: 'skillChoice' }>,
+  ): ActResult {
+    const r = this.round!;
+    const prompt = r.prompt;
+    if (!prompt) return { ok: false, error: '当前没有技能选择' };
+    if (seat !== prompt.seat) return { ok: false, error: '还没有轮到你进行技能选择' };
+    if (action.promptId !== prompt.id) return { ok: false, error: '技能选择已失效' };
+    if (prompt.kind === 'tiles') {
+      const chosen = action.tiles ?? [];
+      const need = prompt.selectCount ?? 1;
+      if (chosen.length !== need) return { ok: false, error: `需要选择 ${need} 张牌` };
+      const avail = new Map<string, number>();
+      for (const c of prompt.tiles ?? []) avail.set(c.tile, (avail.get(c.tile) ?? 0) + 1);
+      for (const t of chosen) {
+        const left = avail.get(t) ?? 0;
+        if (left <= 0) return { ok: false, error: '选择了不在候选中的牌' };
+        avail.set(t, left - 1);
+      }
+      r.prompt = null;
+      r.phase = 'discard';
+      prompt.resolve({ tiles: chosen });
+      return { ok: true, changed: true };
+    }
+    const choice = action.choice ?? '';
+    if (!(prompt.choices ?? []).some((c) => c.id === choice)) {
+      return { ok: false, error: '无效的技能选项' };
+    }
+    r.prompt = null;
+    r.phase = 'discard';
+    prompt.resolve({ choice });
+    return { ok: true, changed: true };
+  }
+
+  getTimeoutSkillAction(seat: number): GameAction | null {
+    const r = this.round;
+    const prompt = r?.prompt;
+    if (!r || !prompt || prompt.seat !== seat) return null;
+    if (prompt.kind === 'tiles') {
+      const tiles =
+        prompt.defaultTiles ??
+        (prompt.tiles ?? []).slice(0, prompt.selectCount ?? 1).map((c) => c.tile);
+      return { type: 'skillChoice', promptId: prompt.id, tiles };
+    }
+    return {
+      type: 'skillChoice',
+      promptId: prompt.id,
+      choice: prompt.defaultChoice ?? prompt.choices?.[0]?.id ?? '',
+    };
+  }
+
+  private promptCandidates(p: RoundPlayerState, excludeLocked: boolean): SkillPromptTile[] {
+    const out: SkillPromptTile[] = [];
+    p.concealed.forEach((tile, index) => {
+      if (excludeLocked && this.isLockedTile(p, tile)) return;
+      out.push({ index, tile });
+    });
+    return out;
+  }
+
+  private isLockedTile(p: RoundPlayerState, tile: Tile): boolean {
+    return (p.skillState.lockedCounts?.[kindOf(tile)] ?? 0) > 0;
+  }
+
+  private maxCounts(): number[] {
+    const r = this.round!;
+    const out = new Array<number>(34).fill(4);
+    for (const [key, extra] of Object.entries(r.extraCopies)) out[Number(key)] = 4 + extra;
+    return out;
+  }
+
+  private getSkillWaitsForTiles(seat: number, tiles: Tile[], meldCount: number): number[] {
+    const skill = this.players[seat]?.skill ?? null;
+    const maxCounts = this.maxCounts();
+    if (skill === 'blank' || skill === 'zhong') {
+      return getWildcardWaits(tiles, meldCount, this.constants.sanma, skill as WildcardSkill, maxCounts);
+    }
+    return getWaitsFromCounts(countsFromTiles(tiles), meldCount, this.constants.sanma, maxCounts);
+  }
+
+  // ------------------------------------------------------------------
   // Public action entry points
   // ------------------------------------------------------------------
 
@@ -455,6 +709,9 @@ export class MahjongGame {
     const p = r.players[seat];
     if (!p) return { ok: false, error: '无效座位' };
 
+    if (action.type === 'skillChoice') return this.handleSkillChoice(seat, action);
+    if (r.phase === 'prompt') return { ok: false, error: '请先完成技能选择' };
+
     if (r.phase === 'calls') {
       if (action.type === 'call' || action.type === 'pass') {
         return this.respondCall(seat, action);
@@ -463,6 +720,8 @@ export class MahjongGame {
     }
 
     if (r.turn !== seat) return { ok: false, error: '还没有轮到你' };
+
+    if (action.type === 'placeWall') return this.doPlaceWall(seat, action.tile);
 
     switch (action.type) {
       case 'discard':
@@ -489,7 +748,7 @@ export class MahjongGame {
   getActions(seat: number): AvailableActions {
     const r = this.round;
     const empty = emptyActions(seat);
-    if (!r || r.phase === 'ended') return empty;
+    if (!r || r.phase === 'ended' || r.phase === 'prompt') return empty;
     if (r.phase === 'calls') {
       const pending = r.pending;
       if (!pending) return empty;
@@ -512,19 +771,22 @@ export class MahjongGame {
     let waits: number[] = [];
     if (drawn) {
       const base = removeOne(p.concealed, drawn.tile);
-      if (base) waits = getWaitsForTiles(base, p.melds.length, sanma);
+      if (base) waits = this.getSkillWaitsForTiles(seat, base, p.melds.length);
     } else {
-      waits = getWaitsForTiles(p.concealed, p.melds.length, sanma);
+      waits = this.getSkillWaitsForTiles(seat, p.concealed, p.melds.length);
     }
 
     let canTsumo = false;
     let tsumoPreview: ScoreResult | undefined;
-    if (drawn) {
-      const ctx = this.buildTsumoContext(seat, drawn);
+    let winMethod: 'tsumo' | 'ron' | null = null;
+    if (drawn && !p.skillState.blockTsumo) {
+      const absorbRon = drawn.fromRiverSeat != null && drawn.fromRiverSeat !== seat;
+      const ctx = absorbRon ? this.buildAbsorbRonContext(seat, drawn) : this.buildTsumoContext(seat, drawn);
       const s = scoreHand(ctx);
       if (s.valid) {
         canTsumo = true;
         tsumoPreview = s;
+        winMethod = absorbRon ? 'ron' : 'tsumo';
       }
     }
 
@@ -546,7 +808,7 @@ export class MahjongGame {
         seen.add(k);
         const rest = removeOne(p.concealed, t);
         if (!rest) continue;
-        const w = getWaitsForTiles(rest, p.melds.length, sanma);
+        const w = this.getSkillWaitsForTiles(seat, rest, p.melds.length);
         if (w.length > 0) riichiDiscardKinds.push(k);
       }
       canRiichi = riichiDiscardKinds.length > 0;
@@ -581,6 +843,13 @@ export class MahjongGame {
       canKita = this.canKitaNow(seat);
     }
 
+    const canPlaceWall =
+      p.skill === 'reverse' &&
+      r.placeEligibleSeat === seat &&
+      p.concealed.some(
+        (t) => !this.isLockedTile(p, t) && (!p.riichi || (r.drawn != null && t === r.drawn.tile)),
+      );
+
     return {
       seat,
       canDiscard: true,
@@ -596,6 +865,8 @@ export class MahjongGame {
       waiting: false,
       riichiOnlyDrawn: p.riichi,
       waits,
+      canPlaceWall,
+      winMethod,
     };
   }
 
@@ -654,9 +925,9 @@ export class MahjongGame {
     if (kindOf(r.drawn.tile) !== kind) return false;
     const beforeConcealed = removeOne(p.concealed, r.drawn.tile);
     if (!beforeConcealed) return false;
-    const beforeWaits = getWaitsForTiles(beforeConcealed, p.melds.length, this.constants.sanma);
+    const beforeWaits = this.getSkillWaitsForTiles(seat, beforeConcealed, p.melds.length);
     const after = removeTilesOfKind(p.concealed, kind, 4).rest;
-    const afterWaits = getWaitsFromCounts(countsFromTiles(after), p.melds.length + 1, this.constants.sanma);
+    const afterWaits = this.getSkillWaitsForTiles(seat, after, p.melds.length + 1);
     return afterWaits.length > 0 && sameNumberArray(beforeWaits, afterWaits);
   }
 
@@ -675,7 +946,7 @@ export class MahjongGame {
   private getPlayerWaits(seat: number): number[] {
     const r = this.round!;
     const p = r.players[seat];
-    return getWaitsFromCounts(countsFromTiles(p.concealed), p.melds.length, this.constants.sanma);
+    return this.getSkillWaitsForTiles(seat, p.concealed, p.melds.length);
   }
 
   private hasDiscardFuriten(seat: number, waits: number[]): boolean {
@@ -752,6 +1023,7 @@ export class MahjongGame {
       ippatsu?: boolean;
       tenhou?: boolean;
       chiihou?: boolean;
+      uraOverride?: Tile[];
     },
   ): ScoreContext {
     const r = this.round!;
@@ -783,10 +1055,23 @@ export class MahjongGame {
       tenhou: opts.tenhou ?? false,
       chiihou: opts.chiihou ?? false,
       doraIndicators: r.doraIndicators,
-      uraIndicators: r.uraIndicators.slice(0, r.doraIndicators.length),
+      uraIndicators: opts.uraOverride ? [...opts.uraOverride] : [...r.uraIndicators],
       honba: r.honba,
       pao: pao ? { from: pao.from, yaku: pao.yaku } : null,
+      skill: this.players[seat]?.skill ?? null,
     };
+  }
+
+  private buildAbsorbRonContext(seat: number, drawn: DrawnState): ScoreContext {
+    const p = this.round!.players[seat];
+    return this.buildScoreContext(seat, drawn.tile, {
+      tsumo: false,
+      concealedWithWin: p.concealed,
+      loserSeat: drawn.fromRiverSeat ?? null,
+      houtei: false,
+      chankan: false,
+      ippatsu: p.ippatsu,
+    });
   }
 
   private buildTsumoContext(seat: number, drawn: DrawnState): ScoreContext {
@@ -816,6 +1101,7 @@ export class MahjongGame {
       chankan: boolean;
       ippatsu?: boolean;
       onlyKokushi?: boolean;
+      uraOverride?: Tile[];
     },
   ): ScoreResult | null {
     const r = this.round!;
@@ -831,6 +1117,7 @@ export class MahjongGame {
       houtei: opts.houtei,
       chankan: opts.chankan,
       ippatsu: opts.ippatsu ?? p.ippatsu,
+      uraOverride: opts.uraOverride,
     });
     const score = scoreHand(ctx);
     if (!score.valid) return null;
@@ -858,7 +1145,8 @@ export class MahjongGame {
         this.exhaustiveDraw();
         return;
       }
-      tile = r.liveWall.pop()!;
+      const reverse = this.players[seat].skill === 'reverse';
+      tile = reverse ? r.liveWall.shift()! : r.liveWall.pop()!;
       r.drawn = { tile, rinshan: false, haitei: r.liveWall.length === 0 };
     }
     r.turn = seat;
@@ -867,13 +1155,190 @@ export class MahjongGame {
     p.concealed.push(tile);
     p.concealed = sortTiles(p.concealed);
     p.tempFuriten = false;
+    p.skillState.blockTsumo = false;
     p.drawCount += 1;
+    r.drawSerial += 1;
+    this.maybeOfferGift(seat);
+  }
+
+  private doPlaceWall(seat: number, tile: Tile): ActResult {
+    const r = this.round!;
+    const p = r.players[seat];
+    if (p.skill !== 'reverse') return { ok: false, error: '你没有倒反天罡' };
+    if (r.phase !== 'discard' || r.turn !== seat || r.placeEligibleSeat !== seat) {
+      return { ok: false, error: '当前不能暗置入牌山' };
+    }
+    if (!p.concealed.includes(tile)) return { ok: false, error: '手牌中没有这张牌' };
+    if (this.isLockedTile(p, tile)) return { ok: false, error: '锁牌不能暗置入牌山' };
+    if (p.riichi && (!r.drawn || tile !== r.drawn.tile)) return { ok: false, error: '立直后只能暗置摸到的牌' };
+    const next = (seat + 1) % this.playerCount;
+    p.concealed = removeOne(p.concealed, tile)!;
+    if (this.players[next].skill === 'reverse') r.liveWall.unshift(tile);
+    else r.liveWall.push(tile);
+    r.placeEligibleSeat = null;
+    r.drawn = null;
+    p.skillState.blockTsumo = false;
+    r.lastDiscard = null;
+    r.lastDiscardHoutei = false;
+    r.lastDiscardWasRiichiDeclaration = false;
+    this.pushLog(`${this.seatLabel(seat)} 发动倒反天罡，将一张牌暗置入牌山最前端`);
+    this.afterDiscardPassed();
+    return { ok: true, changed: true };
+  }
+
+  private maybeOfferGift(seat: number): void {
+    const r = this.round!;
+    const p = r.players[seat];
+    if (p.skill !== 'gift' || p.riichi) return;
+    if (p.skillState.giftLastDrawSerial === r.drawSerial) return;
+    const used = p.skillState.giftUsed ?? 0;
+    if (used >= r.callCount + 3) return;
+    if (this.players[seat].isBot && r.drawn) {
+      if (scoreHand(this.buildTsumoContext(seat, r.drawn)).valid) return;
+    }
+    const remaining = r.callCount + 3 - used;
+    this.askSkill(
+      {
+        kind: 'confirm',
+        seat,
+        skill: 'gift',
+        title: '礼尚往来',
+        message: `是否发动礼尚往来？本局剩余 ${remaining} 次`,
+        choices: [
+          { id: 'yes', label: '发动' },
+          { id: 'no', label: '不发动' },
+        ],
+      },
+      { defaultChoice: 'no' },
+      (res) => {
+        p.skillState.giftLastDrawSerial = r.drawSerial;
+        if (res.choice !== 'yes') {
+          r.phase = 'discard';
+          return;
+        }
+        const targets = r.players.filter((x) => x.seat !== seat);
+        this.askSkill(
+          {
+            kind: 'options',
+            seat,
+            skill: 'gift',
+            title: '礼尚往来：选择目标玩家',
+            choices: targets.map((t) => ({
+              id: `target:${t.seat}`,
+              label: this.seatLabel(t.seat),
+              detail: this.players[t.seat].name,
+            })),
+          },
+          { defaultChoice: `target:${targets[0].seat}` },
+          (res2) => {
+            const targetSeat = Number((res2.choice ?? '').split(':')[1]);
+            const targetP = r.players[targetSeat];
+            if (!targetP) {
+              r.phase = 'discard';
+              return;
+            }
+            const candidates = this.promptCandidates(p, true);
+            this.askSkill(
+              {
+                kind: 'tiles',
+                seat,
+                skill: 'gift',
+                title: `礼尚往来：送给 ${this.seatLabel(targetSeat)} 一张牌`,
+                message: '送出的牌只有你和对方可见，不会进入牌河',
+                tiles: candidates,
+                selectCount: 1,
+              },
+              { defaultTiles: candidates.length > 0 ? [candidates[candidates.length - 1].tile] : [] },
+              (res3) => {
+                const giftTile = res3.tiles?.[0];
+                if (!giftTile || !p.concealed.includes(giftTile)) {
+                  r.phase = 'discard';
+                  return;
+                }
+                p.concealed = removeOne(p.concealed, giftTile)!;
+                p.skillState.giftUsed = (p.skillState.giftUsed ?? 0) + 1;
+                this.pushLog(`${this.seatLabel(seat)} 对 ${this.seatLabel(targetSeat)} 发动礼尚往来`);
+
+                const giftRon = this.evaluateRonOption(targetSeat, giftTile, {
+                  from: seat,
+                  houtei: false,
+                  chankan: false,
+                });
+                if (giftRon) {
+                  this.pushLog(`${this.seatLabel(targetSeat)} 对送出的牌荣和`);
+                  this.settleRonWins([{ seat: targetSeat, tile: giftTile, score: giftRon }], seat, 'gift');
+                  return;
+                }
+
+                const finishReturn = (retTile: Tile) => {
+                  if (retTile === giftTile) {
+                    // target returns the gifted tile itself; target hand stays the original 13 tiles.
+                  } else {
+                    const removed = removeOne(targetP.concealed, retTile);
+                    if (!removed) {
+                      r.phase = 'discard';
+                      p.concealed = sortTiles([...p.concealed, giftTile]);
+                      return;
+                    }
+                    targetP.concealed = sortTiles([...removed, giftTile]);
+                  }
+                  const returnRon = this.evaluateRonOption(seat, retTile, {
+                    from: targetSeat,
+                    houtei: false,
+                    chankan: false,
+                  });
+                  if (returnRon) {
+                    this.pushLog(`${this.seatLabel(seat)} 对还回的牌荣和`);
+                    this.settleRonWins([{ seat, tile: retTile, score: returnRon }], targetSeat, 'return');
+                    return;
+                  }
+                  p.concealed = sortTiles([...p.concealed, retTile]);
+                  if (r.drawn && !p.concealed.includes(r.drawn.tile)) {
+                    r.drawn = { ...r.drawn, tile: retTile };
+                  }
+                  p.skillState.blockTsumo = true;
+                  r.phase = 'discard';
+                  this.pushLog(
+                    `${this.seatLabel(targetSeat)} ${retTile === giftTile ? '原样还回' : '留下了送出的牌'}`,
+                  );
+                };
+
+                if (targetP.riichi) {
+                  finishReturn(giftTile);
+                  return;
+                }
+                const retCandidates = this.promptCandidates(targetP, true);
+                retCandidates.push({ index: retCandidates.length, tile: giftTile });
+                this.askSkill(
+                  {
+                    kind: 'tiles',
+                    seat: targetSeat,
+                    skill: 'gift',
+                    title: `礼尚往来：${this.players[seat].name} 向你送牌`,
+                    message: '请选择要还回的牌（可以原样还回送出的牌）',
+                    tiles: retCandidates,
+                    selectCount: 1,
+                    originalTile: giftTile,
+                  },
+                  { defaultTiles: [giftTile] },
+                  (res4) => {
+                    const retTile = res4.tiles?.[0] ?? giftTile;
+                    finishReturn(retTile);
+                  },
+                );
+              },
+            );
+          },
+        );
+      },
+    );
   }
 
   private doDiscard(seat: number, tile: Tile, declareRiichi: boolean): ActResult {
     const r = this.round!;
     const p = r.players[seat];
     if (!p.concealed.includes(tile)) return { ok: false, error: '手牌中没有这张牌' };
+    if (this.isLockedTile(p, tile)) return { ok: false, error: '瞒天过海锁定的牌不能打出' };
 
     if (p.riichi) {
       if (declareRiichi) return { ok: false, error: '已经立直' };
@@ -892,14 +1357,18 @@ export class MahjongGame {
       if (r.liveWall.length < minWall) return { ok: false, error: `牌山剩余不足 ${minWall} 枚，不能立直` };
       const rest = removeOne(p.concealed, tile);
       if (!rest) return { ok: false, error: '手牌中没有这张牌' };
-      const waits = getWaitsForTiles(rest, p.melds.length, this.constants.sanma);
+      const waits = this.getSkillWaitsForTiles(seat, rest, p.melds.length);
       if (waits.length === 0) return { ok: false, error: '打出此牌后未听牌，不能立直' };
     }
 
     const tsumogiri = r.drawn != null && r.drawn.tile === tile;
-    const houteiDraw = (r.drawn?.haitei ?? false) || r.liveWall.length === 0;
+    const houteiDraw =
+      (r.drawn?.haitei ?? false) ||
+      (r.liveWall.length === 0 && !r.rinshanLoop && !r.drawn?.absorb);
     p.concealed = removeOne(p.concealed, tile)!;
     p.kuikaeForbidden = null;
+    p.skillState.blockTsumo = false;
+    r.placeEligibleSeat = null;
 
     if (p.riichi && p.ippatsu) p.ippatsu = false;
 
@@ -919,6 +1388,7 @@ export class MahjongGame {
     p.discards.push({ tile, tsumogiri, riichi: declareRiichi, called: false });
     r.lastDiscard = { seat, tile };
     r.lastDiscardHoutei = houteiDraw;
+    r.lastDiscardWasRiichiDeclaration = declareRiichi;
     r.drawn = null;
 
     const options = this.buildDiscardOptions(seat, tile);
@@ -958,6 +1428,7 @@ export class MahjongGame {
       if (start < 0 || start > 6) continue;
       const startKind = suitStart + start;
       const needKinds = [startKind, startKind + 1, startKind + 2].filter((x) => x !== k);
+      if (needKinds.some((nk) => (p.skillState.lockedCounts?.[nk] ?? 0) > 0)) continue;
       if (needKinds.every((nk) => countKind(p.concealed, nk) >= 1)) {
         const tiles: Tile[] = [];
         const used = new Set<number>();
@@ -983,6 +1454,8 @@ export class MahjongGame {
     const k = kindOf(tile);
     const options: Record<number, CallOption[]> = {};
     const nextSeat = (discarder + 1) % n;
+    const watchDiscarder = r.players[discarder].skill === 'watch';
+    let watchBlocked = false;
 
     for (let offset = 1; offset < n; offset++) {
       const seat = (discarder + offset) % n;
@@ -996,21 +1469,33 @@ export class MahjongGame {
       });
       if (ron) opts.push({ id: 'ron', type: 'ron', tile, preview: ron });
 
+      const canPon = countKind(p.concealed, k) >= 2;
+      const canKan = countKind(p.concealed, k) >= 3 && this.canUseKanResource();
+      const chiOpts = seat === nextSeat ? this.chiOptionsFor(seat, tile) : [];
+
       if (!p.riichi && !r.lastDiscardHoutei) {
-        if (countKind(p.concealed, k) >= 2) {
-          opts.push({ id: 'pon', type: 'pon', tile });
-        }
-        if (countKind(p.concealed, k) >= 3 && this.canUseKanResource()) {
-          opts.push({ id: 'kan', type: 'kan', tile });
-        }
-        if (seat === nextSeat) {
-          for (const chiTiles of this.chiOptionsFor(seat, tile)) {
+        if (watchDiscarder) {
+          if (canPon || canKan || chiOpts.length > 0) watchBlocked = true;
+        } else {
+          if (canPon) opts.push({ id: 'pon', type: 'pon', tile });
+          if (canKan) opts.push({ id: 'kan', type: 'kan', tile });
+          for (const chiTiles of chiOpts) {
             opts.push({ id: `chi:${chiTiles.join(',')}`, type: 'chi', tile, chiTiles });
           }
         }
       }
 
       if (opts.length > 0) options[seat] = opts;
+    }
+    if (watchBlocked) {
+      const list = r.players[discarder].discards;
+      for (let i = list.length - 1; i >= 0; i--) {
+        if (!list[i].called) {
+          list[i].skillBlocked = true;
+          break;
+        }
+      }
+      this.pushLog(`${this.seatLabel(discarder)} 发动守望莱茵：此弃牌不可被吃、碰或明杠`);
     }
     return options;
   }
@@ -1117,7 +1602,7 @@ export class MahjongGame {
     } else if (window.kind === 'kita') {
       this.completeKita(window.from);
     } else {
-      this.completeAnkan(window.from, decl!.kind);
+      this.completeAnkan(window.from, decl!.kind, decl!.fakeTiles ?? []);
     }
   }
 
@@ -1141,6 +1626,9 @@ export class MahjongGame {
 
     this.breakIppatsu();
     r.noCallsYet = false;
+    r.callCount += 1;
+    if (r.absorbLoop && r.absorbLoop.seat === from) r.absorbLoop = null;
+    if (r.rinshanLoop && r.rinshanLoop.seat === from) r.rinshanLoop = null;
 
     if (option.type === 'chi') {
       const chiTiles = option.chiTiles!;
@@ -1163,6 +1651,7 @@ export class MahjongGame {
       r.turn = caller;
       r.drawn = null;
       r.phase = 'discard';
+      r.placeEligibleSeat = caller;
       this.pushLog(`${this.seatLabel(caller)} 吃 ${tileLabel(tile)}（${chiTiles.map(tileLabel).join(' ')}）`);
       return;
     }
@@ -1182,6 +1671,7 @@ export class MahjongGame {
       r.turn = caller;
       r.drawn = null;
       r.phase = 'discard';
+      r.placeEligibleSeat = caller;
       this.pushLog(`${this.seatLabel(caller)} 碰 ${tileLabel(tile)}`);
       this.recordPaoIfTriggered(caller, from, 'pon');
       return;
@@ -1212,7 +1702,7 @@ export class MahjongGame {
       r.pendingKanDora += 1;
       this.recordPaoIfTriggered(caller, from, 'kan');
       this.drawFor(caller, true);
-      r.phase = 'discard';
+      if (this.round?.phase === 'discard') r.placeEligibleSeat = caller;
     }
   }
 
@@ -1285,8 +1775,14 @@ export class MahjongGame {
     const r = this.round!;
     r.pending = null;
     this.revealPendingKanDora();
-    const n = this.playerCount;
+    const discarder = r.turn;
+    if (this.maybeOfferRotate(discarder, () => this.afterRotateCheck())) return;
+    this.afterRotateCheck();
+  }
 
+  private afterRotateCheck(): void {
+    const r = this.round!;
+    const n = this.playerCount;
     if (n === 4 && r.noCallsYet) {
       const firsts = r.players.map((p) => p.discards[0]);
       if (
@@ -1301,13 +1797,459 @@ export class MahjongGame {
         return;
       }
     }
+    if (this.maybeOfferPeek(() => this.continueAfterDiscardMain())) return;
+    this.continueAfterDiscardMain();
+  }
 
-    const next = (r.turn + 1) % n;
+  private continueAfterDiscardMain(): void {
+    const r = this.round!;
+    const n = this.playerCount;
+    const discarder = r.turn;
+
+    // 吸星大法：每次弃牌通过后继续下一次吸取。
+    if (r.absorbLoop) {
+      const loop = r.absorbLoop;
+      if (loop.seat === discarder) {
+        if (loop.remaining > 0 && this.hasAbsorbableRivers()) {
+          this.drawNextAbsorb(loop.seat);
+          return;
+        }
+        r.absorbLoop = null;
+        this.pushLog(`${this.seatLabel(loop.seat)} 的吸星大法结束`);
+      } else {
+        r.absorbLoop = null;
+      }
+    }
+
+    // 荒牌前的岭上摸打循环（最后一搏 / 恭喜发财）。
+    if (r.rinshanLoop) {
+      const loop = r.rinshanLoop;
+      if (loop.seat === discarder) {
+        if (loop.skill === 'last') {
+          if (r.rinshan.length > 0) {
+            this.drawFor(loop.seat, true);
+            return;
+          }
+        } else if ((loop.remaining ?? 0) > 0 && r.rinshan.length > 0) {
+          loop.remaining = (loop.remaining ?? 0) - 1;
+          this.drawFor(loop.seat, true);
+          return;
+        }
+        r.rinshanLoop = null;
+        this.pushLog(`${this.seatLabel(loop.seat)} 的${loop.skill === 'last' ? '最后一搏' : '恭喜发财'}结束`);
+      } else {
+        r.rinshanLoop = null;
+      }
+    }
+
+    // 铁索连环：弃牌通过后额外摸一张。
+    const pDiscarder = r.players[discarder];
+    if (
+      pDiscarder.skill === 'chain' &&
+      !pDiscarder.riichi &&
+      r.lastDiscard &&
+      r.lastDiscard.seat === discarder &&
+      pDiscarder.skillState.chainKind === kindOf(r.lastDiscard.tile) &&
+      r.liveWall.length > 0
+    ) {
+      this.pushLog(`${this.seatLabel(discarder)} 发动铁索连环，额外摸牌`);
+      this.drawFor(discarder, false);
+      return;
+    }
+
     if (r.liveWall.length === 0) {
+      if (this.maybeStartWallEndSkills()) return;
       this.exhaustiveDraw();
       return;
     }
+
+    const next = (discarder + 1) % n;
+    const nextP = r.players[next];
+    if (nextP.skill === 'absorb' && !nextP.skillState.used) {
+      this.maybeOfferAbsorb(next);
+      return;
+    }
     this.drawFor(next, false);
+  }
+
+  private maybeOfferRotate(discarder: number, cont: () => void): boolean {
+    const r = this.round!;
+    const p = r.players[discarder];
+    if (p.skill !== 'rotate' || p.skillState.used) return false;
+    if (!r.lastDiscard || r.lastDiscard.seat !== discarder) return false;
+    if (r.players.some((pl) => pl.riichi)) return false;
+    this.askSkill(
+      {
+        kind: 'options',
+        seat: discarder,
+        skill: 'rotate',
+        title: '扭转乾坤',
+        message: '你的弃牌已通过。是否将全场未鸣牌河整体轮转一格？',
+        choices: [
+          { id: 'cw', label: '顺时针轮转' },
+          { id: 'ccw', label: '逆时针轮转' },
+          { id: 'cancel', label: '不发动' },
+        ],
+      },
+      { defaultChoice: 'cancel' },
+      (res) => {
+        if (res.choice === 'cw' || res.choice === 'ccw') {
+          p.skillState.used = true;
+          this.rotateRivers(res.choice === 'cw' ? 1 : -1);
+          this.pushLog(`${this.seatLabel(discarder)} 发动扭转乾坤（${res.choice === 'cw' ? '顺时针' : '逆时针'}）`);
+        }
+        cont();
+      },
+    );
+    return true;
+  }
+
+  private rotateRivers(dir: 1 | -1): void {
+    const r = this.round!;
+    const n = this.playerCount;
+    const uncalled = r.players.map((p) => p.discards.filter((d) => !d.called));
+    const called = r.players.map((p) => p.discards.filter((d) => d.called));
+    for (let target = 0; target < n; target++) {
+      const source = (target - dir + n) % n;
+      r.players[target].discards = [...called[target], ...uncalled[source]];
+    }
+    r.lastDiscard = null;
+    r.lastDiscardWasRiichiDeclaration = false;
+  }
+
+  private hasAbsorbableRivers(): boolean {
+    const r = this.round!;
+    return r.players.some((p) => p.discards.some((d) => !d.called));
+  }
+
+  private maybeOfferAbsorb(seat: number): void {
+    const r = this.round!;
+    const p = r.players[seat];
+    const count = r.callCount + 3;
+    this.askSkill(
+      {
+        kind: 'confirm',
+        seat,
+        skill: 'absorb',
+        title: '吸星大法',
+        message: `是否发动吸星大法？本次将从牌河吸取 ${count} 张牌`,
+        choices: [
+          { id: 'yes', label: '发动' },
+          { id: 'no', label: '不发动' },
+        ],
+      },
+      { defaultChoice: 'no' },
+      (res) => {
+        if (res.choice !== 'yes') {
+          this.drawFor(seat, false);
+          return;
+        }
+        p.skillState.used = true;
+        if (!this.hasAbsorbableRivers()) {
+          this.pushLog(`${this.seatLabel(seat)} 发动吸星大法，但牌河为空，改为正常摸牌`);
+          this.drawFor(seat, false);
+          return;
+        }
+        r.absorbLoop = { seat, remaining: count };
+        this.pushLog(`${this.seatLabel(seat)} 发动吸星大法`);
+        this.drawNextAbsorb(seat);
+      },
+    );
+  }
+
+  private drawNextAbsorb(seat: number): void {
+    const r = this.round!;
+    const loop = r.absorbLoop;
+    if (!loop || loop.seat !== seat || loop.remaining <= 0) return;
+    const pool: { owner: number; index: number }[] = [];
+    for (const p of r.players) {
+      p.discards.forEach((d, index) => {
+        if (!d.called) pool.push({ owner: p.seat, index });
+      });
+    }
+    if (pool.length === 0) {
+      r.absorbLoop = null;
+      const next = (seat + 1) % this.playerCount;
+      if (r.liveWall.length > 0) this.drawFor(next, false);
+      else this.exhaustiveDraw();
+      return;
+    }
+    const pick = pool[Math.floor(this.rng() * pool.length)];
+    const ownerP = r.players[pick.owner];
+    const removed = ownerP.discards.splice(pick.index, 1)[0];
+    loop.remaining -= 1;
+    const p = r.players[seat];
+    r.turn = seat;
+    r.phase = 'discard';
+    r.pending = null;
+    p.concealed = sortTiles([...p.concealed, removed.tile]);
+    r.drawn = {
+      tile: removed.tile,
+      rinshan: false,
+      haitei: false,
+      fromRiverSeat: pick.owner,
+      absorb: true,
+    };
+    p.tempFuriten = false;
+    p.skillState.blockTsumo = false;
+    r.drawSerial += 1;
+    this.pushLog(`${this.seatLabel(seat)} 从 ${this.seatLabel(pick.owner)} 的牌河吸取 ${tileLabel(removed.tile)}`);
+  }
+
+  private maybeStartWallEndSkills(): boolean {
+    const r = this.round!;
+    if (r.wallEndSkillsDone) return false;
+    const lastOwner = r.players.find((p) => p.skill === 'last');
+    if (lastOwner && r.rinshan.length > 0) {
+      r.wallEndSkillsDone = true;
+      r.rinshanLoop = { seat: lastOwner.seat, skill: 'last', remaining: null };
+      this.pushLog(`${this.seatLabel(lastOwner.seat)} 发动最后一搏`);
+      this.drawFor(lastOwner.seat, true);
+      return true;
+    }
+    const faOwner = r.players.find((p) => p.skill === 'fa' && this.countFa(p) > 0);
+    if (faOwner) {
+      r.wallEndSkillsDone = true;
+      const n = this.countFa(faOwner);
+      const m = this.constants.sanma ? n * 2 : n;
+      this.askSkill(
+        {
+          kind: 'confirm',
+          seat: faOwner.seat,
+          skill: 'fa',
+          title: '恭喜发财',
+          message: `是否发动恭喜发财？将追加 ${Math.min(m, r.rinshan.length)} 次岭上摸打`,
+          choices: [
+            { id: 'yes', label: '发动' },
+            { id: 'no', label: '不发动' },
+          ],
+        },
+        { defaultChoice: 'no' },
+        (res) => {
+          if (res.choice === 'yes') {
+            const remaining = Math.min(m, r.rinshan.length);
+            if (remaining > 0) {
+              r.rinshanLoop = { seat: faOwner.seat, skill: 'fa', remaining: remaining - 1 };
+              this.pushLog(`${this.seatLabel(faOwner.seat)} 发动恭喜发财，追加 ${remaining} 次岭上摸打`);
+              this.drawFor(faOwner.seat, true);
+              return;
+            }
+          }
+          this.exhaustiveDraw();
+        },
+      );
+      return true;
+    }
+    if (lastOwner) {
+      r.wallEndSkillsDone = true;
+      return false;
+    }
+    r.wallEndSkillsDone = true;
+    return false;
+  }
+
+  private countFa(p: RoundPlayerState): number {
+    const isFa = (t: Tile) => kindOf(t) === 32;
+    let count = p.concealed.filter(isFa).length;
+    for (const m of p.melds) count += (m.actualTiles ?? m.tiles).filter(isFa).length;
+    return count;
+  }
+
+  private maybeOfferPeek(cont: () => void): boolean {
+    const r = this.round!;
+    if (!r.lastDiscardWasRiichiDeclaration || !r.lastDiscard) return false;
+    const seat = r.turn;
+    const p = r.players[seat];
+    if (!p.riichi || p.skill !== 'peek' || p.skillState.used) return false;
+    this.askSkill(
+      {
+        kind: 'confirm',
+        seat,
+        skill: 'peek',
+        title: '窥里知命',
+        message: '立直已成立。是否发动窥里知命，依次揭示全部里宝牌指示牌？',
+        choices: [
+          { id: 'yes', label: '发动' },
+          { id: 'no', label: '不发动' },
+        ],
+      },
+      { defaultChoice: 'no' },
+      (res) => {
+        p.skillState.used = true;
+        if (res.choice === 'yes') this.runPeekSequence(seat, cont);
+        else cont();
+      },
+    );
+    return true;
+  }
+
+  private peekUraList(): Tile[] {
+    const r = this.round!;
+    if (!this.constants.sanma) {
+      return [r.doraTiles[1], r.doraTiles[3], r.doraTiles[5], r.doraTiles[7], r.doraTiles[9]].filter(
+        (t): t is Tile => t !== undefined,
+      );
+    }
+    const list = [r.doraTiles[1], r.doraTiles[3], r.doraTiles[5]].filter((t): t is Tile => t !== undefined);
+    while (list.length < 5 && r.shiftedDead.length >= 2) {
+      list.push(r.shiftedDead.shift()!, r.shiftedDead.shift()!);
+    }
+    return list.slice(0, 5);
+  }
+
+  private peekWinScore(declarerSeat: number, seat: number, tile: Tile, ura: Tile[]): ScoreResult | null {
+    const r = this.round!;
+    const p = r.players[seat];
+    if (seat === declarerSeat) {
+      const ctx = this.buildScoreContext(seat, tile, {
+        tsumo: true,
+        concealedWithWin: [...p.concealed, tile],
+        loserSeat: null,
+        ippatsu: p.ippatsu,
+        tenhou: seat === this.dealer && r.noCallsYet && p.drawCount === 1 && p.discards.length === 1,
+        chiihou: seat !== this.dealer && r.noCallsYet && p.drawCount === 1 && p.discards.length === 1,
+        uraOverride: ura,
+      });
+      const score = scoreHand(ctx);
+      return score.valid ? score : null;
+    }
+    return this.evaluateRonOption(seat, tile, {
+      from: declarerSeat,
+      houtei: false,
+      chankan: false,
+      ippatsu: p.ippatsu,
+      uraOverride: ura,
+    });
+  }
+
+  private runPeekSequence(declarerSeat: number, cont: () => void): void {
+    const r = this.round!;
+    const allUra = this.peekUraList();
+    r.peekRevealedUra = [];
+    const wins: { seat: number; tile: Tile; score: ScoreResult; self: boolean }[] = [];
+    const wonSeats = new Set<number>();
+    this.pushLog(`${this.seatLabel(declarerSeat)} 发动窥里知命`);
+
+    const finish = () => {
+      r.uraIndicators = [...allUra];
+      if (wins.length === 0) {
+        this.pushLog('窥里知命：全部未命中，里宝牌指示牌保持公开');
+        cont();
+        return;
+      }
+      this.settlePeekWins(declarerSeat, wins);
+    };
+
+    const processIndicator = (idx: number) => {
+      if (idx >= allUra.length) {
+        finish();
+        return;
+      }
+      const ind = allUra[idx];
+      r.peekRevealedUra.push(ind);
+      this.pushLog(`窥里知命揭示第 ${idx + 1} 张里宝牌指示牌：${tileLabel(ind)}`);
+      const revealed = [...r.peekRevealedUra];
+      const hits: { seat: number; score: ScoreResult; self: boolean }[] = [];
+      for (const p of r.players) {
+        if (wonSeats.has(p.seat)) continue;
+        const score = this.peekWinScore(declarerSeat, p.seat, ind, revealed);
+        if (score) hits.push({ seat: p.seat, score, self: p.seat === declarerSeat });
+      }
+      const askHit = (pos: number) => {
+        if (pos >= hits.length) {
+          processIndicator(idx + 1);
+          return;
+        }
+        const hit = hits[pos];
+        this.askSkill(
+          {
+            kind: 'confirm',
+            seat: hit.seat,
+            skill: 'peek',
+            title: '窥里知命：命中',
+            message: `${tileLabel(ind)} 可以${hit.self ? '自摸' : '荣和'}，是否和牌？`,
+            choices: [
+              { id: 'win', label: '和' },
+              { id: 'skip', label: '跳过' },
+            ],
+          },
+          { defaultChoice: 'skip' },
+          (res) => {
+            if (res.choice === 'win') {
+              wonSeats.add(hit.seat);
+              wins.push({ seat: hit.seat, tile: ind, score: hit.score, self: hit.self });
+            }
+            askHit(pos + 1);
+          },
+        );
+      };
+      askHit(0);
+    };
+    processIndicator(0);
+  }
+
+  private settlePeekWins(
+    declarerSeat: number,
+    wins: { seat: number; tile: Tile; score: ScoreResult; self: boolean }[],
+  ): void {
+    const r = this.round!;
+    const n = this.playerCount;
+    const delta = new Array<number>(n).fill(0);
+    const winnerInfos: WinnerInfo[] = [];
+    for (const w of wins) {
+      const p = r.players[w.seat];
+      for (const pay of w.score.payments) {
+        this.players[pay.from].points -= pay.amount;
+        this.players[w.seat].points += pay.amount;
+        delta[pay.from] -= pay.amount;
+        delta[w.seat] += pay.amount;
+      }
+      winnerInfos.push({
+        seat: w.seat,
+        from: w.self ? null : declarerSeat,
+        winningTile: w.tile,
+        tsumo: w.self,
+        score: w.score,
+        hand: sortTiles([...p.concealed, w.tile]),
+        melds: p.melds.map((m) => ({ ...m, tiles: [...m.tiles] })),
+        kita: [...p.kita],
+      });
+    }
+    let sticksAwarded: { seat: number; amount: number } | null = null;
+    if (this.riichiSticks > 0) {
+      const amount = this.riichiSticks * 1000;
+      const sorted = [...wins].sort(
+        (a, b) => ((a.seat - declarerSeat + n) % n) - ((b.seat - declarerSeat + n) % n),
+      );
+      const receiver = sorted[0].seat;
+      this.players[receiver].points += amount;
+      delta[receiver] += amount;
+      sticksAwarded = { seat: receiver, amount };
+      this.riichiSticks = 0;
+    }
+    const winnerSeats = wins.map((w) => w.seat);
+    const revealed = this.revealAll(winnerSeats, winnerInfos);
+    const dealerContinues = winnerSeats.includes(this.dealer);
+    const nextHonba = dealerContinues ? r.honba + 1 : 0;
+    const summary = winnerInfos
+      .map((w) => `${this.seatLabel(w.seat)} ${w.tsumo ? '自摸' : '荣和'} ${describeScore(w.score)}`)
+      .join(' / ');
+    const message = `窥里知命：${summary}`;
+    this.pushLog(message);
+    const result: RoundResultView = {
+      reason: wins.some((w) => !w.self) ? 'ron' : 'tsumo',
+      winners: winnerInfos,
+      loserSeat: wins.some((w) => !w.self) ? declarerSeat : null,
+      delta,
+      tenpaiSeats: [],
+      notenSeats: [],
+      revealed,
+      honbaBefore: r.honba,
+      sticksAwarded,
+      next: null,
+      message,
+    };
+    this.commitRoundEnd(result, 'win', dealerContinues, nextHonba);
   }
 
   // ------------------------------------------------------------------
@@ -1318,9 +2260,21 @@ export class MahjongGame {
     const r = this.round!;
     const p = r.players[seat];
     if (!r.drawn) return { ok: false, error: '当前不能自摸' };
-    const ctx = this.buildTsumoContext(seat, r.drawn);
+    if (p.skillState.blockTsumo) return { ok: false, error: '礼尚往来换牌后本次不能自摸' };
+    const absorbRon = r.drawn.fromRiverSeat != null && r.drawn.fromRiverSeat !== seat;
+    const ctx = absorbRon ? this.buildAbsorbRonContext(seat, r.drawn) : this.buildTsumoContext(seat, r.drawn);
     const score = scoreHand(ctx);
     if (!score.valid) return { ok: false, error: score.error ?? '无役，不能和牌' };
+    if (absorbRon) {
+      const source = r.drawn.fromRiverSeat!;
+      this.pushLog(`${this.seatLabel(seat)} 从 ${this.seatLabel(source)} 的牌河吸取并荣和`);
+      this.settleRonWins(
+        [{ seat, tile: r.drawn.tile, score, tileInHand: true }],
+        source,
+        'absorb',
+      );
+      return { ok: true, changed: true };
+    }
 
     const delta = new Array<number>(this.playerCount).fill(0);
     for (const pay of score.payments) {
@@ -1352,7 +2306,9 @@ export class MahjongGame {
     const revealed = this.revealAll([seat], [winner]);
     const dealerContinues = seat === this.dealer;
     const nextHonba = dealerContinues ? r.honba + 1 : 0;
-    const message = `${this.seatLabel(seat)} 自摸 ${describeScore(score)}`;
+    const message = `${this.seatLabel(seat)} 自摸 ${describeScore(score)}${
+      score.skillNote ? `（${score.skillNote}）` : ''
+    }`;
     this.pushLog(message);
 
     const result: RoundResultView = {
@@ -1372,8 +2328,31 @@ export class MahjongGame {
     return { ok: true, changed: true };
   }
 
+  private matchWouldEnd(outcome: 'win' | 'draw' | 'abortive', dealerContinues: boolean): boolean {
+    const c = this.constants;
+    if (outcome !== 'abortive' && this.players.some((p) => p.points < 0)) return true;
+    const schedLast = this.rules.length === 'east' ? 0 : 1;
+    const maxWind = schedLast + 1;
+    const isAllLast = this.roundWind === schedLast && this.handNumber === 4;
+    const isExtension = this.roundWind > schedLast;
+    const isMaxFinal = this.roundWind === maxWind && this.handNumber === 4;
+    if (outcome === 'abortive') return isMaxFinal;
+    if (isAllLast) {
+      if (dealerContinues) {
+        const top = this.rankSeatsByPoints()[0];
+        if (top === this.dealer && this.players[this.dealer].points >= c.returnPoints) return true;
+      } else if (this.players.some((p) => p.points >= c.returnPoints)) {
+        return true;
+      }
+    } else if (isExtension) {
+      if (this.players.some((p) => p.points >= c.returnPoints)) return true;
+      if (isMaxFinal) return true;
+    }
+    return false;
+  }
+
   private settleRonWins(
-    wins: { seat: number; tile: Tile; score: ScoreResult }[],
+    wins: { seat: number; tile: Tile; score: ScoreResult; tileInHand?: boolean }[],
     loserSeat: number,
     via: RonVia,
   ): void {
@@ -1399,7 +2378,7 @@ export class MahjongGame {
         winningTile: w.tile,
         tsumo: false,
         score: w.score,
-        hand: sortTiles([...p.concealed, w.tile]),
+        hand: sortTiles(w.tileInHand ? p.concealed : [...p.concealed, w.tile]),
         melds: p.melds.map((m) => ({ ...m, tiles: [...m.tiles] })),
         kita: [...p.kita],
       });
@@ -1416,32 +2395,90 @@ export class MahjongGame {
     }
 
     const winnerSeats = sorted.map((w) => w.seat);
-    const revealed = this.revealAll(winnerSeats, winnerInfos);
-    const dealerContinues = winnerSeats.includes(this.dealer);
-    const nextHonba = dealerContinues ? r.honba + 1 : 0;
     const methodText =
-      via === 'chankan' ? '抢杠' : via === 'robbing-kita' ? '抢北' : via === 'robbing-ankan' ? '抢暗杠' : '荣和';
-    const summary = winnerInfos
-      .map((w) => `${this.seatLabel(w.seat)} ${methodText} ${describeScore(w.score)}`)
-      .join(' / ');
-    const message = via === 'discard' ? summary : `${methodText}！${summary}`;
-    this.pushLog(message);
+      via === 'chankan'
+        ? '抢杠'
+        : via === 'robbing-kita'
+          ? '抢北'
+          : via === 'robbing-ankan'
+            ? '抢暗杠'
+            : via === 'gift'
+              ? '礼尚往来'
+              : via === 'return'
+                ? '礼尚往来还牌'
+                : via === 'absorb'
+                  ? '吸星大法'
+                  : '荣和';
 
-    const result: RoundResultView = {
-      reason: 'ron',
-      winners: winnerInfos,
-      loserSeat,
-      via: via === 'discard' ? undefined : via,
-      delta,
-      tenpaiSeats: [],
-      notenSeats: [],
-      revealed,
-      honbaBefore: r.honba,
-      sticksAwarded,
-      next: null,
-      message,
+    const finalize = (dealerContinues: boolean, nextHonba: number, throneUsed: boolean) => {
+      const revealed = this.revealAll(winnerSeats, winnerInfos);
+      const baseSummary = winnerInfos
+        .map(
+          (w) =>
+            `${this.seatLabel(w.seat)} ${methodText} ${describeScore(w.score)}${
+              w.score.skillNote ? `（${w.score.skillNote}）` : ''
+            }`,
+        )
+        .join(' / ');
+      const message = `${via === 'discard' ? '' : `${methodText}！`}${baseSummary}${
+        throneUsed ? ' · 黄金王座：庄家支付 1500 点继续坐庄' : ''
+      }`;
+      this.pushLog(message);
+      const result: RoundResultView = {
+        reason: 'ron',
+        winners: winnerInfos,
+        loserSeat,
+        via: via === 'discard' ? undefined : via,
+        delta,
+        tenpaiSeats: [],
+        notenSeats: [],
+        revealed,
+        honbaBefore: r.honba,
+        sticksAwarded,
+        next: null,
+        message,
+      };
+      this.commitRoundEnd(result, 'win', dealerContinues, nextHonba);
     };
-    this.commitRoundEnd(result, 'win', dealerContinues, nextHonba);
+
+    const normalDealerContinues = winnerSeats.includes(this.dealer);
+    const normalNextHonba = normalDealerContinues ? r.honba + 1 : 0;
+    const dealerP = r.players[this.dealer];
+    const throneEligible =
+      dealerP.skill === 'throne' &&
+      !winnerSeats.includes(this.dealer) &&
+      loserSeat !== this.dealer &&
+      this.players[this.dealer].points >= 1500 &&
+      !this.matchWouldEnd('win', normalDealerContinues);
+
+    if (throneEligible) {
+      this.askSkill(
+        {
+          kind: 'confirm',
+          seat: this.dealer,
+          skill: 'throne',
+          title: '黄金王座',
+          message: '支付 1500 点继续坐庄（保留庄家、本场 +1、计入连庄）？',
+          choices: [
+            { id: 'yes', label: '发动（支付 1500 点）' },
+            { id: 'no', label: '不发动' },
+          ],
+        },
+        { defaultChoice: 'no' },
+        (res) => {
+          if (res.choice === 'yes') {
+            this.players[this.dealer].points -= 1500;
+            delta[this.dealer] -= 1500;
+            this.pushLog(`${this.seatLabel(this.dealer)} 发动黄金王座，支付 1500 点继续坐庄`);
+            finalize(true, r.honba + 1, true);
+          } else {
+            finalize(normalDealerContinues, normalNextHonba, false);
+          }
+        },
+      );
+      return;
+    }
+    finalize(normalDealerContinues, normalNextHonba, false);
   }
 
   // ------------------------------------------------------------------
@@ -1470,6 +2507,57 @@ export class MahjongGame {
     if (!r.drawn) return { ok: false, error: '当前不能暗杠' };
     if (!this.canAnkanKind(seat, kind)) return { ok: false, error: '当前不能暗杠此牌' };
 
+    // 立直后禁用瞒天过海；未立直且仍有其他手牌时提供假杠选择。
+    if (p.skill === 'fakekan' && !p.riichi) {
+      const others = p.concealed.filter((t) => kindOf(t) !== kind && !this.isLockedTile(p, t));
+      const choices: SkillPromptChoice[] = [{ id: 'k:0', label: '普通暗杠' }];
+      if (others.length >= 1) choices.push({ id: 'k:1', label: '瞒天过海：藏 1 张手牌' });
+      if (others.length >= 2) choices.push({ id: 'k:2', label: '瞒天过海：藏 2 张手牌' });
+      if (choices.length > 1) {
+        this.askSkill(
+          {
+            kind: 'options',
+            seat,
+            skill: 'fakekan',
+            title: `暗杠 ${kindLabel(kind)}：是否发动瞒天过海？`,
+            message: '藏入手牌后留下的真牌会被锁定，不能打出，只能用于最终和牌牌型',
+            choices,
+          },
+          { defaultChoice: 'k:0' },
+          (res) => {
+            const k = Number((res.choice ?? 'k:0').split(':')[1]);
+            if (k <= 0) {
+              this.proceedAnkan(seat, kind, []);
+              return;
+            }
+            const fakeCandidates = this.promptCandidates(p, true).filter((c) => kindOf(c.tile) !== kind);
+            this.askSkill(
+              {
+                kind: 'tiles',
+                seat,
+                skill: 'fakekan',
+                title: `瞒天过海：选择 ${k} 张藏入杠中的手牌`,
+                message: '这些牌会从手牌移入杠中，其余真牌将作为锁牌留在手里',
+                tiles: fakeCandidates,
+                selectCount: k,
+              },
+              { defaultTiles: fakeCandidates.slice(0, k).map((c) => c.tile) },
+              (res2) => {
+                this.proceedAnkan(seat, kind, res2.tiles ?? []);
+              },
+            );
+          },
+        );
+        return { ok: true, changed: true };
+      }
+    }
+    this.proceedAnkan(seat, kind, []);
+    return { ok: true, changed: true };
+  }
+
+  private proceedAnkan(seat: number, kind: number, fakeTiles: Tile[]): void {
+    const r = this.round!;
+    const p = r.players[seat];
     const tileForRob = tileCode(kind, false);
     const options = this.buildRobOptions(seat, tileForRob, 'ankan');
     if (Object.keys(options).length > 0) {
@@ -1479,16 +2567,15 @@ export class MahjongGame {
         from: seat,
         options,
         responses: {},
-        declaration: { kind },
+        declaration: { kind, fakeTiles: fakeTiles.length > 0 ? [...fakeTiles] : undefined },
       };
       r.phase = 'calls';
-      return { ok: true, changed: true };
+      return;
     }
-    this.completeAnkan(seat, kind);
-    return { ok: true, changed: true };
+    this.completeAnkan(seat, kind, fakeTiles);
   }
 
-  private completeAnkan(seat: number, kind: number): void {
+  private completeAnkan(seat: number, kind: number, fakeTiles: Tile[] = []): void {
     const r = this.round!;
     r.pending = null;
     const p = r.players[seat];
@@ -1496,9 +2583,29 @@ export class MahjongGame {
       this.abortiveDraw('four-kans');
       return;
     }
-    const { removed, rest } = removeTilesOfKind(p.concealed, kind, 4);
+    const k = fakeTiles.length;
+    const realInHandBefore = removeTilesOfKind(p.concealed, kind, 4 - k);
+    let rest = realInHandBefore.rest;
+    for (const ft of fakeTiles) {
+      const nextRest = removeOne(rest, ft);
+      if (!nextRest) {
+        // Should not happen after validation; fall back to normal ankan.
+        return this.completeAnkan(seat, kind, []);
+      }
+      rest = nextRest;
+    }
     p.concealed = sortTiles(rest);
-    p.melds.push({ type: 'ankan', tiles: sortTiles(removed), kind, from: seat });
+    if (k > 0) {
+      p.skillState.lockedCounts = p.skillState.lockedCounts ?? {};
+      p.skillState.lockedCounts[kind] = (p.skillState.lockedCounts[kind] ?? 0) + k;
+    }
+    p.melds.push({
+      type: 'ankan',
+      tiles: k > 0 ? sortTiles([tileCode(kind), tileCode(kind), tileCode(kind), tileCode(kind)]) : sortTiles(realInHandBefore.removed),
+      kind,
+      from: seat,
+      actualTiles: k > 0 ? [...realInHandBefore.removed, ...fakeTiles] : undefined,
+    });
     p.tempFuriten = false;
     r.kanCount += 1;
     r.kansBySeat[seat] += 1;
@@ -1560,12 +2667,15 @@ export class MahjongGame {
     }
     r.kanCount += 1;
     r.kansBySeat[seat] += 1;
+    r.callCount += 1;
     this.shiftLiveTileToDead();
     r.pendingKanDora += 1;
     this.breakIppatsu();
     r.noCallsYet = false;
+    r.placeEligibleSeat = null;
     this.pushLog(`${this.seatLabel(seat)} 加杠 ${tileLabel(addedTile)}`);
     this.drawFor(seat, true);
+    if (this.round?.phase === 'discard') r.placeEligibleSeat = seat;
   }
 
   private declareKita(seat: number): ActResult {
@@ -1755,6 +2865,21 @@ export class MahjongGame {
     this.commitRoundEnd(result, 'draw', dealerContinues, honbaNext);
   }
 
+  private revealFakeKans(): void {
+    const r = this.round!;
+    for (const p of r.players) {
+      for (const m of p.melds) {
+        if (!m.actualTiles) continue;
+        const fake = m.actualTiles.filter((t) => kindOf(t) !== m.kind);
+        this.pushLog(
+          `瞒天过海揭示：${this.seatLabel(p.seat)} 的 ${kindLabel(m.kind)} 暗杠中藏有 ${fake
+            .map(tileLabel)
+            .join('、')}；手牌中锁定的 ${kindLabel(m.kind)} 保留`,
+        );
+      }
+    }
+  }
+
   private abortiveDraw(reason: AbortiveReason): void {
     const r = this.round!;
     const message = `途中流局：${ABORT_NAMES[reason]}（庄家连庄）`;
@@ -1783,6 +2908,7 @@ export class MahjongGame {
     nextHonba: number,
   ): void {
     const r = this.round!;
+    this.revealFakeKans();
     r.phase = 'ended';
     r.pending = null;
     r.drawn = null;

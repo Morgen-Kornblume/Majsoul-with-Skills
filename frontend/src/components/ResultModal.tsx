@@ -118,8 +118,14 @@ function WinnerBlock({ game, winner, loserSeat }: { game: GamePush; winner: Winn
       : game.roundResult?.via === 'robbing-kita'
         ? '抢北'
         : game.roundResult?.via === 'robbing-ankan'
-          ? '抢暗杠'
-          : '';
+        ? '抢暗杠'
+        : game.roundResult?.via === 'gift'
+          ? '礼尚往来'
+          : game.roundResult?.via === 'return'
+            ? '礼尚往来还牌'
+            : game.roundResult?.via === 'absorb'
+              ? '吸星大法'
+              : '';
   const p = game.round?.players[winner.seat];
   const limitText = score.limitLabel;
   const summaryText =
@@ -183,6 +189,7 @@ function WinnerBlock({ game, winner, loserSeat }: { game: GamePush; winner: Winn
         <ScoreChips score={score} />
         <div className="score-summary-line">
           <span className="score-summary-main">{summaryText}</span>
+          {score.skillNote && <span className="score-skill-note">{score.skillNote}</span>}
           {score.honbaBonus > 0 && <span>本场加成 +{formatPoints(score.honbaBonus)}</span>}
           <span>合计支付 {formatPoints(score.total)} 点</span>
         </div>

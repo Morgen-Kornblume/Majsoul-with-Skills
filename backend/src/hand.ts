@@ -116,13 +116,18 @@ export function isCompleteStructure(counts: number[], meldCount: number): boolea
   return shapes.standard.length > 0 || shapes.chiitoi || shapes.kokushi;
 }
 
-export function getWaitsFromCounts(countsIn: number[], meldCount: number, sanma: boolean): number[] {
+export function getWaitsFromCounts(
+  countsIn: number[],
+  meldCount: number,
+  sanma: boolean,
+  maxCounts?: number[],
+): number[] {
   const expected = 13 - 3 * meldCount;
   if (expected < 1 || sumCounts(countsIn) !== expected) return [];
   const counts = [...countsIn];
   const waits: number[] = [];
   for (const k of validKinds(sanma)) {
-    if (counts[k] >= 4) continue;
+    if (counts[k] >= (maxCounts?.[k] ?? 4)) continue;
     counts[k]++;
     if (isCompleteStructure(counts, meldCount)) waits.push(k);
     counts[k]--;

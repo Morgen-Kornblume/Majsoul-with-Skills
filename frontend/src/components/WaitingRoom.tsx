@@ -147,7 +147,7 @@ export default function WaitingRoom({ room, connected, onError, onLeave }: Waiti
           <div className="waiting-title">
             <div className="eyebrow">
               <span className="eyebrow-line" />
-              {modeName(room.rules)} · 段位场
+              {modeName(room.rules)} · {room.rules.skillMode ? '技能测试模式' : '段位场'}
             </div>
             <h1>
               等待入座
@@ -165,6 +165,7 @@ export default function WaitingRoom({ room, connected, onError, onLeave }: Waiti
               <span className={room.hasPassword ? 'has-lock' : ''}>{room.hasPassword ? '已设置密码' : '无密码'}</span>
               <span>{room.allowSpectators ? `允许观战${room.spectatorCount > 0 ? ` · ${room.spectatorCount} 人` : ''}` : '禁止观战'}</span>
               <span>{room.thinkBaseSeconds}s+{room.thinkExtraSeconds}s</span>
+              {room.rules.skillMode && <span>技能 · 开局随机不重复</span>}
             </div>
           </div>
         </section>

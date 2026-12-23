@@ -2,9 +2,27 @@ export type Tile = string;
 export type PlayerCount = 3 | 4;
 export type MatchLength = 'east' | 'south';
 
+export const SKILL_NAMES: Record<string, string> = {
+  blank: '一张白纸',
+  reverse: '倒反天罡',
+  absorb: '吸星大法',
+  copy: '多多益善',
+  zhong: '天下归中',
+  watch: '守望莱茵',
+  fa: '恭喜发财',
+  rotate: '扭转乾坤',
+  last: '最后一搏',
+  fakekan: '瞒天过海',
+  gift: '礼尚往来',
+  peek: '窥里知命',
+  chain: '铁索连环',
+  throne: '黄金王座',
+};
+
 export interface GameRules {
   playerCount: PlayerCount;
   length: MatchLength;
+  skillMode?: boolean;
 }
 
 export interface YakuItem {
@@ -37,6 +55,7 @@ export interface ScoreResult {
   honbaBonus: number;
   total: number;
   pointsLabel: string;
+  skillNote?: string;
   error?: string;
 }
 
@@ -57,6 +76,7 @@ export interface ClientMeldView {
   kind: number;
   from: number;
   calledTile?: Tile;
+  actualTiles?: Tile[];
 }
 
 export interface ClientDiscardView {
@@ -65,6 +85,7 @@ export interface ClientDiscardView {
   riichi: boolean;
   called: boolean;
   calledBy?: number;
+  skillBlocked?: boolean;
 }
 
 export interface ClientPlayerView {
@@ -88,6 +109,9 @@ export interface ClientPlayerView {
   kita: Tile[];
   waits: number[] | null;
   tenpai: boolean | null;
+  skill: string | null;
+  chainKind?: number | null;
+  lockedKinds?: number[] | null;
 }
 
 export interface PendingView {
@@ -111,7 +135,7 @@ export interface RoundView {
   rinshanRemaining: number;
   players: ClientPlayerView[];
   logs: string[];
-  context: 'discard' | 'calls' | 'ended';
+  context: 'prompt' | 'discard' | 'calls' | 'ended';
   pending: PendingView | null;
   lastDiscard: { seat: number; tile: Tile } | null;
   roundLabel: string;
@@ -131,6 +155,32 @@ export interface ActionsView {
   waiting: boolean;
   riichiOnlyDrawn: boolean;
   waits: number[];
+  canPlaceWall: boolean;
+  winMethod: 'tsumo' | 'ron' | null;
+}
+
+export interface SkillPromptChoice {
+  id: string;
+  label: string;
+  detail?: string;
+}
+
+export interface SkillPromptTile {
+  index: number;
+  tile: Tile;
+}
+
+export interface SkillPromptView {
+  id: string;
+  seat: number;
+  skill: string;
+  kind: 'confirm' | 'options' | 'tiles';
+  title: string;
+  message?: string;
+  choices?: SkillPromptChoice[];
+  tiles?: SkillPromptTile[];
+  selectCount?: number;
+  originalTile?: Tile;
 }
 
 export interface WinnerInfo {
@@ -165,7 +215,7 @@ export interface RoundResultView {
   reason: 'tsumo' | 'ron' | 'nagashi' | 'draw' | 'abortive';
   winners: WinnerInfo[];
   loserSeat: number | null;
-  via?: 'chankan' | 'robbing-kita' | 'robbing-ankan';
+  via?: 'chankan' | 'robbing-kita' | 'robbing-ankan' | 'gift' | 'return' | 'absorb';
   delta: number[];
   tenpaiSeats: number[];
   notenSeats: number[];
@@ -196,7 +246,7 @@ export interface FinalResultView {
   sticksAwardedTo: number | null;
 }
 
-export type GameStage = 'discard' | 'calls' | 'roundEnded' | 'matchEnded';
+export type GameStage = 'prompt' | 'discard' | 'calls' | 'roundEnded' | 'matchEnded';
 
 export interface TimeControlView {
   enabled: boolean;
@@ -224,6 +274,8 @@ export interface GamePush {
   finalResult: FinalResultView | null;
   readySeats: number[];
   myWaits: number[];
+  prompt: SkillPromptView | null;
+  promptSeat: number | null;
   advanceAt: number | null;
   version: number;
   timeControl: TimeControlView;
@@ -367,6 +419,10 @@ export interface ReplaySnapshotPlayer {
   kita: Tile[];
   waits: number[];
   tenpai: boolean;
+  skill?: string | null;
+  chainKind?: number | null;
+  copySelection?: Tile[];
+  lockedKinds?: number[];
 }
 
 export interface ReplaySnapshotRound {
@@ -382,11 +438,11 @@ export interface ReplaySnapshotRound {
   players: ReplaySnapshotPlayer[];
   lastDiscard: { seat: number; tile: Tile } | null;
   roundLabel: string;
-  phase: 'discard' | 'calls' | 'ended';
+  phase: 'prompt' | 'discard' | 'calls' | 'ended';
 }
 
 export interface ReplaySnapshot {
-  stage: 'discard' | 'calls' | 'roundEnded' | 'matchEnded';
+  stage: GameStage;
   round: ReplaySnapshotRound | null;
   roundResult: RoundResultView | null;
   finalResult: FinalResultView | null;
@@ -413,6 +469,8 @@ export type GameAction =
   | { type: 'kyushu' }
   | { type: 'call'; optionId: string }
   | { type: 'pass' }
+  | { type: 'placeWall'; tile: Tile }
+  | { type: 'skillChoice'; promptId: string; choice?: string; tiles?: Tile[] }
   | { type: 'ready' };
 
 export interface AckResult {

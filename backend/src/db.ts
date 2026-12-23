@@ -76,6 +76,7 @@ export const SCHEMA_STATEMENTS: string[] = [
     room_code VARCHAR(16) NOT NULL,
     player_count TINYINT NOT NULL,
     match_length VARCHAR(12) NOT NULL,
+    skill_mode TINYINT(1) NOT NULL DEFAULT 0,
     started_at DATETIME(3) NOT NULL,
     ended_at DATETIME(3) NOT NULL,
     final_round_label VARCHAR(16) NULL,
@@ -182,6 +183,14 @@ export class Database {
     if (lastError) throw lastError;
     for (const stmt of SCHEMA_STATEMENTS) {
       await this.pool.query(stmt);
+    }
+    const [skillModeCols] = await this.pool.query<RowDataPacket[]>(
+      "SHOW COLUMNS FROM matches LIKE 'skill_mode'",
+    );
+    if (skillModeCols.length === 0) {
+      await this.pool.query(
+        "ALTER TABLE matches ADD COLUMN skill_mode TINYINT(1) NOT NULL DEFAULT 0 AFTER match_length",
+      );
     }
   }
 

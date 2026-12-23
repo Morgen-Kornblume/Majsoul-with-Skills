@@ -2,9 +2,46 @@ export type Tile = string;
 export type PlayerCount = 3 | 4;
 export type MatchLength = 'east' | 'south';
 
+export const SKILL_IDS = [
+  'blank',
+  'reverse',
+  'absorb',
+  'copy',
+  'zhong',
+  'watch',
+  'fa',
+  'rotate',
+  'last',
+  'fakekan',
+  'gift',
+  'peek',
+  'chain',
+  'throne',
+] as const;
+
+export type SkillId = (typeof SKILL_IDS)[number];
+
+export const SKILL_NAMES: Record<SkillId, string> = {
+  blank: '一张白纸',
+  reverse: '倒反天罡',
+  absorb: '吸星大法',
+  copy: '多多益善',
+  zhong: '天下归中',
+  watch: '守望莱茵',
+  fa: '恭喜发财',
+  rotate: '扭转乾坤',
+  last: '最后一搏',
+  fakekan: '瞒天过海',
+  gift: '礼尚往来',
+  peek: '窥里知命',
+  chain: '铁索连环',
+  throne: '黄金王座',
+};
+
 export interface GameRules {
   playerCount: PlayerCount;
   length: MatchLength;
+  skillMode?: boolean;
 }
 
 export interface RuleConstants {
@@ -63,9 +100,11 @@ export interface Meld {
   kind: number;
   from: number;
   calledTile?: Tile;
+  /** Physical tiles concealed under a fake ankan (瞒天过海). */
+  actualTiles?: Tile[];
 }
 
-export type RoundPhase = 'discard' | 'calls' | 'ended';
+export type RoundPhase = 'prompt' | 'discard' | 'calls' | 'ended';
 
 export interface Discard {
   tile: Tile;
@@ -73,6 +112,7 @@ export interface Discard {
   riichi: boolean;
   called: boolean;
   calledBy?: number;
+  skillBlocked?: boolean;
 }
 
 export type CallType = 'ron' | 'pon' | 'chi' | 'kan';
@@ -95,7 +135,7 @@ export interface PendingWindow {
   responses: Record<number, string>;
   riichiDeclaration?: boolean;
   houtei?: boolean;
-  declaration?: { kind: number; addedTile?: Tile };
+  declaration?: { kind: number; addedTile?: Tile; fakeTiles?: Tile[] };
 }
 
 export interface YakuItem {
@@ -128,5 +168,31 @@ export interface ScoreResult {
   honbaBonus: number;
   total: number;
   pointsLabel: string;
+  skillNote?: string;
   error?: string;
+}
+
+export interface SkillPromptChoice {
+  id: string;
+  label: string;
+  detail?: string;
+}
+
+export interface SkillPromptTile {
+  index: number;
+  tile: Tile;
+}
+
+export interface SkillPromptView {
+  id: string;
+  seat: number;
+  skill: SkillId;
+  kind: 'confirm' | 'options' | 'tiles';
+  title: string;
+  message?: string;
+  choices?: SkillPromptChoice[];
+  tiles?: SkillPromptTile[];
+  selectCount?: number;
+  /** For target return prompts: the tile originally gifted (AI can return it directly). */
+  originalTile?: Tile;
 }

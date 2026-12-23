@@ -3,10 +3,12 @@ import type {
   Meld,
   Payment,
   ScoreResult,
+  SkillId,
   Tile,
   YakuItem,
   YakumanItem,
 } from './types';
+import { wildcardAssignments, wildcardNote } from './wildcards';
 import { ruleConstants } from './types';
 import {
   DRAGON_KINDS,
@@ -64,6 +66,17 @@ export interface ScoreContext {
   uraIndicators: Tile[];
   honba: number;
   pao?: { from: number; yaku: 'daisangen' | 'daisuushii' } | null;
+  skill?: SkillId | null;
+  logicalConcealed?: Tile[];
+  logicalWinTile?: Tile;
+}
+
+function logicalHand(ctx: ScoreContext): Tile[] {
+  return ctx.logicalConcealed ?? ctx.concealedWithWin;
+}
+
+function logicalWin(ctx: ScoreContext): Tile {
+  return ctx.logicalWinTile ?? ctx.winTile;
 }
 
 type WaitType = 'tanki' | 'shanpon' | 'ryanmen' | 'kanchan' | 'penchan';
@@ -314,7 +327,7 @@ function doraYaku(ctx: ScoreContext): YakuItem[] {
   const constants = ruleConstants(ctx.rules);
   const sanma = constants.sanma;
   const allPhysical: Tile[] = [...ctx.concealedWithWin];
-  for (const m of ctx.melds) allPhysical.push(...m.tiles);
+  for (const m of ctx.melds) allPhysical.push(...(m.actualTiles ?? m.tiles));
   allPhysical.push(...ctx.kita);
 
   const items: YakuItem[] = [];
@@ -414,7 +427,7 @@ function evaluateStandardVariant(
   fixedSets: EvalSet[],
   closed: boolean,
 ): ScoreResult | null {
-  const winKind = kindOf(ctx.winTile);
+  const winKind = kindOf(logicalWin(ctx));
   const sets: EvalSet[] = [...fixedSets];
   shape.sets.forEach((s: SetShape, idx) => {
     if (s.type === 'sequence') {
@@ -463,7 +476,7 @@ function evaluateStandardVariant(
   if (kanCount >= 4) yakuman.push({ name: '四杠子', yakuman: 1 });
 
   if (ctx.melds.length === 0) {
-    const counts = countsFromTiles(ctx.concealedWithWin);
+    const counts = countsFromTiles(logicalHand(ctx));
     let suit = -1;
     let validSuit = true;
     for (let k = 0; k < 34; k++) {
@@ -622,7 +635,7 @@ function evaluateStandardVariant(
 }
 
 function evaluateChiitoi(ctx: ScoreContext): ScoreResult | null {
-  const counts = countsFromTiles(ctx.concealedWithWin);
+  const counts = countsFromTiles(logicalHand(ctx));
   if (!isChiitoiCounts(counts)) return null;
   const closed = ctx.melds.length === 0;
   const pairKinds: number[] = [];
@@ -654,10 +667,10 @@ function evaluateChiitoi(ctx: ScoreContext): ScoreResult | null {
 }
 
 function evaluateKokushi(ctx: ScoreContext): ScoreResult | null {
-  const counts = countsFromTiles(ctx.concealedWithWin);
+  const counts = countsFromTiles(logicalHand(ctx));
   if (!isKokushiCounts(counts)) return null;
   const pre = counts.slice();
-  pre[kindOf(ctx.winTile)]--;
+  pre[kindOf(logicalWin(ctx))]--;
   const thirteen = isKokushi13Wait(pre);
   const yakuman: YakumanItem[] = [
     thirteen ? { name: '国士无双十三面', yakuman: 2 } : { name: '国士无双', yakuman: 1 },
@@ -673,9 +686,9 @@ function compareScore(a: ScoreResult, b: ScoreResult): number {
   return a.fu - b.fu;
 }
 
-export function scoreHand(ctx: ScoreContext): ScoreResult {
-  const winKind = kindOf(ctx.winTile);
-  const counts = countsFromTiles(ctx.concealedWithWin);
+function scoreHandCore(ctx: ScoreContext): ScoreResult {
+  const winKind = kindOf(logicalWin(ctx));
+  const counts = countsFromTiles(logicalHand(ctx));
   const meldCount = ctx.melds.length;
   const shapes = getWinningShapes(counts, meldCount);
   const closed = ctx.melds.every((m) => m.type === 'ankan');
@@ -697,6 +710,25 @@ export function scoreHand(ctx: ScoreContext): ScoreResult {
   if (shapes.kokushi) consider(evaluateKokushi(ctx));
 
   return best ?? invalidResult();
+}
+
+export function scoreHand(ctx: ScoreContext): ScoreResult {
+  if (ctx.skill === 'blank' || ctx.skill === 'zhong') {
+    let best: ScoreResult | null = null;
+    for (const a of wildcardAssignments(ctx.concealedWithWin, ctx.winTile, ctx.skill)) {
+      const sub: ScoreContext = { ...ctx, logicalConcealed: a.logical, logicalWinTile: a.logicalWinTile };
+      const r = scoreHandCore(sub);
+      if (!r.valid) continue;
+      if (!best || compareScore(r, best) > 0) {
+        best = r;
+        const note = wildcardNote(ctx.concealedWithWin, a.logical, ctx.skill);
+        if (note) best.skillNote = note;
+        else delete best.skillNote;
+      }
+    }
+    return best ?? invalidResult();
+  }
+  return scoreHandCore(ctx);
 }
 
 export function describeScore(score: ScoreResult): string {

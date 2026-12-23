@@ -304,9 +304,88 @@ function chooseCall(game: MahjongGame, seat: number, actions: AvailableActions):
   return { type: 'pass' };
 }
 
-export function chooseBotAction(game: MahjongGame, seat: number): GameAction {
-  const actions = game.getActions(seat);
+function choosePromptAction(game: MahjongGame, seat: number): GameAction {
   const r = game.round!;
+  const prompt = r.prompt!;
+  const fallback = game.getTimeoutSkillAction(seat);
+  if (prompt.kind === 'tiles') {
+    const candidates = prompt.tiles ?? [];
+    if (prompt.skill === 'gift' && prompt.originalTile) {
+      if (candidates.some((c) => c.tile === prompt.originalTile)) {
+        return { type: 'skillChoice', promptId: prompt.id, tiles: [prompt.originalTile] };
+      }
+      return {
+        type: 'skillChoice',
+        promptId: prompt.id,
+        tiles: candidates.length > 0 ? [candidates[0].tile] : [],
+      };
+    }
+    const need = prompt.selectCount ?? 1;
+    if (prompt.skill === 'copy') {
+      const p = r.players[seat];
+      const counts = new Map<Tile, number>();
+      for (const t of p.concealed) counts.set(t, (counts.get(t) ?? 0) + 1);
+      const ranked = [...candidates].sort((a, b) => {
+        const red = (t: Tile) => (isRed(t) ? 1 : 0);
+        const ca = counts.get(a.tile) ?? 0;
+        const cb = counts.get(b.tile) ?? 0;
+        return red(b.tile) - red(a.tile) || cb - ca;
+      });
+      return {
+        type: 'skillChoice',
+        promptId: prompt.id,
+        tiles: ranked.slice(0, need).map((c) => c.tile),
+      };
+    }
+    // 礼尚往来送牌 / 瞒天过海藏牌：选择候选中的前 N 张。
+    return {
+      type: 'skillChoice',
+      promptId: prompt.id,
+      tiles: candidates.slice(0, need).map((c) => c.tile),
+    };
+  }
+  const choices = (prompt.choices ?? []).map((c) => c.id);
+  if (prompt.kind === 'confirm') {
+    const yes = choices.find((id) => id === 'yes' || id === 'win');
+    return { type: 'skillChoice', promptId: prompt.id, choice: yes ?? choices[0] ?? '' };
+  }
+  if (prompt.skill === 'peek' && choices.includes('win')) {
+    return { type: 'skillChoice', promptId: prompt.id, choice: 'win' };
+  }
+  if (prompt.skill === 'rotate' && choices.includes('cw')) {
+    return { type: 'skillChoice', promptId: prompt.id, choice: 'cw' };
+  }
+  if (prompt.skill === 'fakekan') {
+    const bestK = choices.includes('k:2') ? 'k:2' : choices.includes('k:1') ? 'k:1' : choices[0];
+    return { type: 'skillChoice', promptId: prompt.id, choice: bestK ?? 'k:0' };
+  }
+  if (prompt.skill === 'chain') {
+    const p = r.players[seat];
+    let best: string | undefined;
+    let bestCount = -1;
+    for (const c of prompt.choices ?? []) {
+      const kind = Number(c.id.split(':')[1]);
+      if (!Number.isFinite(kind)) continue;
+      const count = p.concealed.filter((t) => kindOf(t) === kind).length;
+      if (count > bestCount) {
+        best = c.id;
+        bestCount = count;
+      }
+    }
+    return { type: 'skillChoice', promptId: prompt.id, choice: best ?? choices[0] };
+  }
+  if (fallback?.type === 'skillChoice') return fallback;
+  return {
+    type: 'skillChoice',
+    promptId: prompt.id,
+    choice: choices[0] ?? '',
+  };
+}
+
+export function chooseBotAction(game: MahjongGame, seat: number): GameAction {
+  const r = game.round!;
+  if (r.phase === 'prompt') return choosePromptAction(game, seat);
+  const actions = game.getActions(seat);
   const p = r.players[seat];
 
   if (r.phase === 'calls') {
@@ -315,6 +394,14 @@ export function chooseBotAction(game: MahjongGame, seat: number): GameAction {
   }
 
   if (actions.canTsumo) return { type: 'tsumo' };
+
+  if (actions.canPlaceWall) {
+    if (p.riichi && r.drawn) return { type: 'placeWall', tile: r.drawn.tile };
+    const tile = [...p.concealed]
+      .reverse()
+      .find((t) => (p.skillState.lockedCounts?.[kindOf(t)] ?? 0) === 0);
+    if (tile) return { type: 'placeWall', tile };
+  }
 
   if (actions.canKita) return { type: 'kita' };
   if (actions.ankanKinds.length > 0) return { type: 'ankan', kind: actions.ankanKinds[0] };

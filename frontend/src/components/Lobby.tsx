@@ -27,6 +27,7 @@ export default function Lobby({ user, stats, rooms, connected, onError, onOpenHi
   const [length, setLength] = useState<MatchLength>('east');
   const [password, setPassword] = useState('');
   const [allowSpectators, setAllowSpectators] = useState(true);
+  const [skillMode, setSkillMode] = useState(false);
   const [thinkBase, setThinkBase] = useState('10');
   const [thinkExtra, setThinkExtra] = useState('30');
   const [joinCode, setJoinCode] = useState('');
@@ -69,6 +70,7 @@ export default function Lobby({ user, stats, rooms, connected, onError, onOpenHi
       length,
       password: password || undefined,
       allowSpectators,
+      skillMode,
       thinkBaseSeconds: baseNum,
       thinkExtraSeconds: extraNum,
     });
@@ -353,6 +355,19 @@ export default function Lobby({ user, stats, rooms, connected, onError, onOpenHi
                   <small>允许其他登录玩家实时观看本房间对局（带密码房间需输入密码）</small>
                 </span>
               </label>
+              <label className="check-row">
+                <input
+                  type="checkbox"
+                  checked={skillMode}
+                  onChange={(e) => setSkillMode(e.target.checked)}
+                  disabled={busy !== null}
+                />
+                <span className="check-box" aria-hidden="true" />
+                <span>
+                  <strong>技能测试模式</strong>
+                  <small>开局时每名玩家随机抽取 1 个技能，不同玩家不会重复；电脑会优先发动技能</small>
+                </span>
+              </label>
             </div>
 
             <div className="think-options">
@@ -401,7 +416,9 @@ export default function Lobby({ user, stats, rooms, connected, onError, onOpenHi
             <div className="rule-box">
               <div className="rule-box-head">
                 <span>{modeName({ playerCount, length })}</span>
-                <span className="rule-tag">{isSanma ? '自摸损 · 拔北' : '赤五 × 3'}</span>
+                <span className="rule-tag">
+                  {skillMode ? '技能模式 · 随机不重复' : isSanma ? '自摸损 · 拔北' : '赤五 × 3'}
+                </span>
               </div>
               <div className="rule-grid">
                 <div>

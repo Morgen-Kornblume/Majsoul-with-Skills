@@ -10,6 +10,7 @@ import type {
   RoomView,
   ScoreResult,
 } from '../types';
+import { SKILL_NAMES } from '../types';
 import { emitAck } from '../socket';
 import { formatPoints, kindLabel, kindLabels, kindOf, modeName, windName } from '../lib/tiles';
 import Tile from './Tile';
@@ -100,6 +101,14 @@ function PlayerTag({
           {player.riichi && <span className="mini-tag riichi">{riichiLabel}</span>}
           {player.ippatsu && <span className="mini-tag ippatsu">一发</span>}
           {isFuriten(player) && <span className="mini-tag furiten">振听</span>}
+          {player.skill && (
+            <span className={`mini-tag skill-tag ${player.skill === 'peek' || player.skill === 'throne' ? 'gold' : ''}`}>
+              {SKILL_NAMES[player.skill] ?? player.skill}
+            </span>
+          )}
+          {player.skill === 'chain' && player.chainKind != null && (
+            <span className="mini-tag chain-tag">铁索 {kindLabel(player.chainKind)}</span>
+          )}
           {!player.connected && !player.isBot && <span className="mini-tag offline">离线</span>}
         </div>
         <div className="tag-points">
@@ -128,11 +137,12 @@ function River({ player, pos }: { player: ClientPlayerView; pos: TablePos }) {
       {player.discards.map((d, i) => (
         <div
           key={`${d.tile}-${i}`}
-          className={`river-cell ${d.riichi ? 'riichi-decl' : ''} ${d.called ? 'called' : ''}`}
-          title={`${d.tile}${d.riichi ? ' · 立直宣言牌' : ''}${d.called ? ' · 已被鸣牌' : ''}`}
+          className={`river-cell ${d.riichi ? 'riichi-decl' : ''} ${d.called ? 'called' : ''} ${d.skillBlocked ? 'skill-blocked' : ''}`}
+          title={`${d.tile}${d.riichi ? ' · 立直宣言牌' : ''}${d.called ? ' · 已被鸣牌' : ''}${d.skillBlocked ? ' · 守望莱茵：不可被吃碰明杠' : ''}`}
         >
           <Tile tile={d.tile} size="sm" rotated={d.riichi} dimmed={d.called} className={d.riichi ? 'riichi-tile' : ''} />
           {d.called && <span className="called-mark">鸣</span>}
+          {d.skillBlocked && <span className="skill-mark">守</span>}
         </div>
       ))}
     </div>
@@ -148,7 +158,7 @@ function MeldView({ meld }: { meld: ClientMeldView }) {
         const called = meld.type !== 'ankan' && t === meld.calledTile;
         return <Tile key={`${t}-${i}`} tile={t} size="sm" faceDown={innerAnkan} className={called ? 'called' : ''} />;
       })}
-      <span className="meld-tag">{label}</span>
+      <span className="meld-tag">{label}{meld.actualTiles ? ' · 揭示' : ''}</span>
     </div>
   );
 }
@@ -185,8 +195,8 @@ function OpponentHand({ player, pos }: { player: ClientPlayerView; pos: TablePos
 
 function CenterConsole({ game, r }: { game: GamePush; r: RoundView }) {
   const active = r.players[r.turn];
-  const statusLabel = r.context === 'ended' ? '本局结束' : r.pending ? '等待回应' : r.turn === game.mySeat ? '你的回合' : `${active?.name ?? ''} 回合`;
-  const fullWall = game.rules.playerCount === 4 ? 69 : 50;
+  const statusLabel = r.context === 'ended' ? '本局结束' : r.context === 'prompt' ? '技能选择' : r.pending ? '等待回应' : r.turn === game.mySeat ? '你的回合' : `${active?.name ?? ''} 回合`;
+  const fullWall = game.rules.playerCount === 4 ? 69 : 54;
   const wallSegments = 18;
   const onSegments = Math.max(0, Math.min(wallSegments, Math.ceil((r.remainingLive / fullWall) * wallSegments)));
   const posMap = new Map<TablePos, ClientPlayerView>();
@@ -293,6 +303,8 @@ export default function GameTable({ game, room, connected, onError, onLeave }: G
   const busyRef = useRef(false);
   const [busy, setBusy] = useState(false);
   const [riichiMode, setRiichiMode] = useState(false);
+  const [placeMode, setPlaceMode] = useState(false);
+  const [promptPicked, setPromptPicked] = useState<number[]>([]);
   const [showLogs, setShowLogs] = useState(false);
   const autoSentRef = useRef('');
   const clockSkewRef = useRef(0);
@@ -312,11 +324,17 @@ export default function GameTable({ game, room, connected, onError, onLeave }: G
 
   useEffect(() => {
     setRiichiMode(false);
+    setPlaceMode(false);
   }, [game.version]);
 
   useEffect(() => {
     if (game.stage !== 'discard' && riichiMode) setRiichiMode(false);
-  }, [game.stage, riichiMode]);
+    if (!game.actions.canPlaceWall && placeMode) setPlaceMode(false);
+  }, [game.stage, riichiMode, game.actions.canPlaceWall, placeMode]);
+
+  useEffect(() => {
+    setPromptPicked([]);
+  }, [game.prompt?.id]);
 
   const sendAction = useCallback(
     async (action: GameAction) => {
@@ -376,7 +394,10 @@ export default function GameTable({ game, room, connected, onError, onLeave }: G
   let hudStatus = '';
   if (game.stage === 'matchEnded') hudStatus = spectating ? '观战结束' : '对局结束';
   else if (game.stage === 'roundEnded') hudStatus = spectating ? '本局结束 · 等待玩家继续' : '本局结束';
-  else if (inCalls) hudStatus = spectating ? '观战中 · 等待鸣牌 / 荣和判定…' : pendingFromMe ? '等待其他玩家回应…' : '鸣牌 / 荣和判定中…';
+  else if (game.stage === 'prompt') {
+    const ps = game.promptSeat != null ? r.players[game.promptSeat] : null;
+    hudStatus = game.prompt ? '请选择技能效果' : `等待 ${ps?.name ?? '玩家'} 进行技能选择…`;
+  } else if (inCalls) hudStatus = spectating ? '观战中 · 等待鸣牌 / 荣和判定…' : pendingFromMe ? '等待其他玩家回应…' : '鸣牌 / 荣和判定中…';
   else hudStatus = isMyTurn ? '你的回合' : spectating ? `观战中 · 轮到 ${r.players[r.turn]?.name ?? ''}` : `轮到 ${r.players[r.turn]?.name ?? ''}`;
 
   const tc = game.timeControl;
@@ -397,8 +418,17 @@ export default function GameTable({ game, room, connected, onError, onLeave }: G
 
   const clickTile = (tile: string, isDrawn: boolean) => {
     if (!canAct || busy) return;
+    if (me.lockedKinds?.includes(kindOf(tile))) {
+      onError('瞒天过海锁定的牌不能打出');
+      return;
+    }
     if (actions.riichiOnlyDrawn && !isDrawn) {
       onError('立直后只能摸切');
+      return;
+    }
+    if (placeMode) {
+      setPlaceMode(false);
+      void sendAction({ type: 'placeWall', tile });
       return;
     }
     if (riichiMode) {
@@ -411,6 +441,34 @@ export default function GameTable({ game, room, connected, onError, onLeave }: G
       return;
     }
     void sendAction({ type: 'discard', tile });
+  };
+
+  const submitPromptChoice = (choice: string) => {
+    if (!game.prompt || busy) return;
+    void sendAction({ type: 'skillChoice', promptId: game.prompt.id, choice });
+  };
+
+  const togglePromptTile = (index: number, tile: string) => {
+    if (!game.prompt || busy) return;
+    const need = game.prompt.selectCount ?? 1;
+    if (need === 1) {
+      void sendAction({ type: 'skillChoice', promptId: game.prompt.id, tiles: [tile] });
+      return;
+    }
+    setPromptPicked((prev) => {
+      if (prev.includes(index)) return prev.filter((i) => i !== index);
+      if (prev.length >= need) return prev;
+      return [...prev, index];
+    });
+  };
+
+  const submitPromptTiles = () => {
+    if (!game.prompt || busy) return;
+    const chosen = promptPicked
+      .map((idx) => game.prompt!.tiles?.find((t) => t.index === idx)?.tile)
+      .filter((t): t is string => Boolean(t));
+    if (chosen.length !== (game.prompt.selectCount ?? 1)) return;
+    void sendAction({ type: 'skillChoice', promptId: game.prompt.id, tiles: chosen });
   };
 
   const renderCallButton = (opt: CallOption, index: number) => {
@@ -534,11 +592,12 @@ export default function GameTable({ game, room, connected, onError, onLeave }: G
               ))}
             </div>
           ) : (
-            <div className={`hand-bottom ${canAct ? 'can-act' : ''} ${riichiMode ? 'riichi-selecting' : ''}`}>
+            <div className={`hand-bottom ${canAct ? 'can-act' : ''} ${riichiMode ? 'riichi-selecting' : ''} ${placeMode ? 'place-selecting' : ''}`}>
             {(me.hand ?? []).map((t, i) => {
               const candidate = actions.riichiDiscardKinds.includes(kindOf(t));
               const lockedByRiichi = actions.riichiOnlyDrawn && canAct;
-              const clickable = canAct && !busy && !lockedByRiichi && (!riichiMode || candidate);
+              const lockedBySkill = Boolean(me.lockedKinds?.includes(kindOf(t)));
+              const clickable = canAct && !busy && !lockedByRiichi && !lockedBySkill && (!riichiMode || candidate);
               return (
                 <Tile
                   key={`${t}-${i}`}
@@ -546,9 +605,9 @@ export default function GameTable({ game, room, connected, onError, onLeave }: G
                   size="xl"
                   onClick={clickable ? () => clickTile(t, false) : undefined}
                   disabled={!clickable}
-                  highlighted={riichiMode && candidate}
-                  dimmed={riichiMode && !candidate}
-                  className={lockedByRiichi ? 'riichi-locked' : ''}
+                  highlighted={(riichiMode && candidate) || placeMode}
+                  dimmed={(riichiMode && !candidate) || lockedBySkill}
+                  className={`${lockedByRiichi ? 'riichi-locked' : ''} ${lockedBySkill ? 'skill-locked' : ''}`}
                 />
               );
             })}
@@ -585,7 +644,18 @@ export default function GameTable({ game, room, connected, onError, onLeave }: G
                   </button>
                 </>
               )}
-              {game.stage === 'discard' && isMyTurn && !riichiMode && (
+              {game.stage === 'discard' && isMyTurn && placeMode && (
+                <>
+                  <div className="riichi-banner">
+                    <span className="riichi-seal place">置</span>
+                    倒反天罡：请选择一张手牌暗置入牌山最前端（不进入牌河）
+                  </div>
+                  <button type="button" className="action-btn ghost" disabled={busy} onClick={() => setPlaceMode(false)}>
+                    取消
+                  </button>
+                </>
+              )}
+              {game.stage === 'discard' && isMyTurn && !riichiMode && !placeMode && (
                 <>
                   {actions.canTsumo && actions.tsumoPreview && (
                     <button
@@ -594,7 +664,7 @@ export default function GameTable({ game, room, connected, onError, onLeave }: G
                       disabled={busy}
                       onClick={() => void sendAction({ type: 'tsumo' })}
                     >
-                      <span>自摸</span>
+                      <span>{actions.winMethod === 'ron' ? '荣和' : '自摸'}</span>
                       <small>
                         {scoreShort(actions.tsumoPreview)} · {actions.tsumoPreview.pointsLabel}
                       </small>
@@ -644,6 +714,20 @@ export default function GameTable({ game, room, connected, onError, onLeave }: G
                     >
                       <span>拔北</span>
                       <small>+1 番 · 摸岭上牌</small>
+                    </button>
+                  )}
+                  {actions.canPlaceWall && (
+                    <button
+                      type="button"
+                      className="action-btn ghost place"
+                      disabled={busy}
+                      onClick={() => {
+                        setRiichiMode(false);
+                        setPlaceMode(true);
+                      }}
+                    >
+                      <span>暗置入牌山</span>
+                      <small>倒反天罡 · 不进入牌河</small>
                     </button>
                   )}
                   {actions.canKyushu && (
@@ -728,6 +812,61 @@ export default function GameTable({ game, room, connected, onError, onLeave }: G
           </aside>
         )}
       </div>
+
+      {!spectating && game.prompt && (
+        <div className="skill-prompt-layer">
+          <div className="skill-prompt-card">
+            <div className="panel-kicker">SKILL · {SKILL_NAMES[game.prompt.skill] ?? game.prompt.skill}</div>
+            <h3>{game.prompt.title}</h3>
+            {game.prompt.message && <p className="skill-prompt-msg">{game.prompt.message}</p>}
+            {game.prompt.kind === 'tiles' ? (
+              <>
+                <div className="skill-prompt-tiles">
+                  {(game.prompt.tiles ?? []).map((c) => {
+                    const picked = promptPicked.includes(c.index);
+                    return (
+                      <button
+                        key={`${c.index}-${c.tile}`}
+                        type="button"
+                        className={`skill-prompt-tile ${picked ? 'selected' : ''}`}
+                        disabled={busy}
+                        onClick={() => togglePromptTile(c.index, c.tile)}
+                      >
+                        <Tile tile={c.tile} size="md" selected={picked} />
+                      </button>
+                    );
+                  })}
+                </div>
+                {(game.prompt.selectCount ?? 1) > 1 && (
+                  <button
+                    type="button"
+                    className="primary-btn"
+                    disabled={busy || promptPicked.length !== (game.prompt.selectCount ?? 1)}
+                    onClick={submitPromptTiles}
+                  >
+                    确认（已选 {promptPicked.length} / {game.prompt.selectCount ?? 1}）
+                  </button>
+                )}
+              </>
+            ) : (
+              <div className="skill-prompt-choices">
+                {(game.prompt.choices ?? []).map((c) => (
+                  <button
+                    key={c.id}
+                    type="button"
+                    className={`skill-choice-btn ${c.id === 'yes' || c.id === 'win' ? 'primary' : ''}`}
+                    disabled={busy}
+                    onClick={() => submitPromptChoice(c.id)}
+                  >
+                    <strong>{c.label}</strong>
+                    {c.detail && <small>{c.detail}</small>}
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
 
       {(game.stage === 'roundEnded' || game.stage === 'matchEnded') && (
         <ResultModal

@@ -175,6 +175,7 @@ interface MatchRow extends RowDataPacket {
   room_code: string;
   player_count: number;
   match_length: string;
+  skill_mode?: number;
   started_at: Date;
   ended_at: Date;
   final_round_label: string | null;
@@ -230,13 +231,14 @@ export class HistoryService {
       const events = record.events;
       const [matchRes] = await conn.execute(
         `INSERT INTO matches
-          (room_code, player_count, match_length, started_at, ended_at, final_round_label, end_reason_code, end_reason,
+          (room_code, player_count, match_length, skill_mode, started_at, ended_at, final_round_label, end_reason_code, end_reason,
            rounds_played, event_count, final_result_json)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         [
           record.roomCode,
           record.rules.playerCount,
           record.rules.length,
+          record.rules.skillMode ? 1 : 0,
           record.startedAt,
           record.endedAt,
           finalResult.finalRoundLabel,
@@ -314,7 +316,7 @@ export class HistoryService {
     if (ids.length === 0) return [];
     const placeholders = ids.map(() => '?').join(',');
     const matchRows = await this.db.query<MatchRow[]>(
-      `SELECT m.id, m.room_code, m.player_count, m.match_length, m.started_at, m.ended_at, m.final_round_label,
+      `SELECT m.id, m.room_code, m.player_count, m.match_length, m.skill_mode, m.started_at, m.ended_at, m.final_round_label,
               m.end_reason_code, m.end_reason, m.rounds_played, m.event_count, m.final_result_json,
               EXISTS(SELECT 1 FROM match_replay_frames rf WHERE rf.match_id = m.id) AS has_replay
        FROM matches m WHERE m.id IN (${placeholders})`,
@@ -350,7 +352,11 @@ export class HistoryService {
       out.push({
         id,
         roomCode: m.room_code,
-        rules: { playerCount: Number(m.player_count) as PlayerCount, length: m.match_length as MatchLength },
+        rules: {
+          playerCount: Number(m.player_count) as PlayerCount,
+          length: m.match_length as MatchLength,
+          ...(Number(m.skill_mode ?? 0) ? { skillMode: true } : {}),
+        },
         startedAt: iso(m.started_at),
         endedAt: iso(m.ended_at),
         finalRoundLabel: m.final_round_label ?? '',
