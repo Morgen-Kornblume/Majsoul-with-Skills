@@ -3,6 +3,7 @@ import type { AuthUser, MatchDetail, MatchEventView, MatchSummary, RoundResultVi
 import { apiRequest } from '../socket';
 import { formatPoints, formatScore, modeShort, roundLabel, tileLabel, windName } from '../lib/tiles';
 import Tile from './Tile';
+import ReplayModal from './ReplayModal';
 
 interface HistoryModalProps {
   token: string;
@@ -166,6 +167,7 @@ export default function HistoryModal({ token, user, onClose, onError }: HistoryM
   const [detail, setDetail] = useState<MatchDetail | null>(null);
   const [detailLoading, setDetailLoading] = useState(false);
   const [eventsOpen, setEventsOpen] = useState(false);
+  const [replayMatchId, setReplayMatchId] = useState<number | null>(null);
 
   const loadList = useCallback(async () => {
     setLoading(true);
@@ -199,6 +201,7 @@ export default function HistoryModal({ token, user, onClose, onError }: HistoryM
   };
 
   return (
+    <>
     <div className="modal-backdrop" onClick={onClose}>
       <div className="account-modal history-modal" onClick={(e) => e.stopPropagation()}>
         <div className="modal-head">
@@ -208,9 +211,16 @@ export default function HistoryModal({ token, user, onClose, onError }: HistoryM
           </div>
           <div className="history-head-actions">
             {detail ? (
-              <button type="button" className="secondary-btn" onClick={() => setDetail(null)}>
-                ← 返回列表
-              </button>
+              <>
+                {detail.hasReplay && (
+                  <button type="button" className="primary-btn" onClick={() => setReplayMatchId(detail.id)}>
+                    观看回放
+                  </button>
+                )}
+                <button type="button" className="secondary-btn" onClick={() => setDetail(null)}>
+                  ← 返回列表
+                </button>
+              </>
             ) : (
               <>
                 {isAdmin && (
@@ -288,9 +298,20 @@ export default function HistoryModal({ token, user, onClose, onError }: HistoryM
                           <small>精算点</small>
                         </div>
                       )}
-                      <button type="button" className="primary-btn" onClick={() => void openDetail(m.id)}>
-                        查看牌谱
-                      </button>
+                      <div className="history-row-buttons">
+                        {m.hasReplay && (
+                          <button type="button" className="primary-btn" onClick={() => setReplayMatchId(m.id)}>
+                            观看回放
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          className={m.hasReplay ? 'secondary-btn' : 'primary-btn'}
+                          onClick={() => void openDetail(m.id)}
+                        >
+                          查看牌谱
+                        </button>
+                      </div>
                     </div>
                   </div>
                 ))}
@@ -388,5 +409,14 @@ export default function HistoryModal({ token, user, onClose, onError }: HistoryM
         )}
       </div>
     </div>
+    {replayMatchId != null && (
+      <ReplayModal
+        matchId={replayMatchId}
+        token={token}
+        onClose={() => setReplayMatchId(null)}
+        onError={onError}
+      />
+    )}
+    </>
   );
 }

@@ -230,6 +230,7 @@ describe('match history API', () => {
     expect(summary.endReasonCode).toBe('agari-yame');
     expect(summary.roundsPlayed).toBe(4);
     expect(summary.eventCount).toBe(5);
+    expect(summary.hasReplay).toBe(false);
     expect(summary.players).toHaveLength(4);
     expect(summary.players[0]).toMatchObject({ seat: 0, name: 'Bob', isYou: true, rank: 1, points: 43200, uma: 15, finalScore: 28.2 });
     expect(summary.myResult).toEqual({ rank: 1, points: 43200, finalScore: 28.2, uma: 15 });
@@ -257,6 +258,13 @@ describe('match history API', () => {
     expect(aliceList.body.total).toBe(0);
     expect((await api(`/api/matches/${matchId}`, 'GET', undefined, aliceToken)).status).toBe(403);
     expect((await api('/api/matches/999999', 'GET', undefined, bobToken)).status).toBe(404);
+
+    // Legacy / snapshot-less records expose an empty replay without leaking anything.
+    const emptyReplay = await api(`/api/matches/${matchId}/replay`, 'GET', undefined, bobToken);
+    expect(emptyReplay.status).toBe(200);
+    expect(emptyReplay.body.frames).toEqual([]);
+    expect(emptyReplay.body.match.hasReplay).toBe(false);
+    expect((await api(`/api/matches/${matchId}/replay`, 'GET', undefined, aliceToken)).status).toBe(403);
 
     // Admin can list all matches and read any detail.
     const adminList = await api('/api/matches?scope=all', 'GET', undefined, adminToken);

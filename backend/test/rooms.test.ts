@@ -298,6 +298,44 @@ describe('socket rooms (authenticated)', () => {
       const roundEnd = detail.events.find((e: any) => e.type === 'roundEnd');
       expect(roundEnd.payload.reason).toBeTruthy();
       expect(roundEnd.payload.revealed.length).toBeGreaterThanOrEqual(0);
+      // Normal history detail must stay lean: snapshots live only in the replay endpoint.
+      for (const ev of detail.events) expect(ev.snapshot).toBeUndefined();
+      expect(match.hasReplay).toBe(true);
+      expect(detail.hasReplay).toBe(true);
+
+      // Full-information replay playback data.
+      const replayRes = await api(`/api/matches/${match.id}/replay`, 'GET', undefined, solo.token);
+      expect(replayRes.status).toBe(200);
+      const frames = replayRes.body.frames as any[];
+      expect(frames.length).toBeGreaterThan(10);
+      expect(frames[0].type).toBe('handStart');
+      expect(frames[0].snapshot.stage).toBe('discard');
+      expect(frames[0].snapshot.round.roundLabel).toBe('东1局');
+      expect(frames[0].snapshot.round.remainingLive).toBe(69);
+      expect(frames[0].snapshot.round.doraIndicators).toHaveLength(1);
+      expect(frames[0].snapshot.round.players.map((p: any) => p.hand.length)).toEqual([14, 13, 13, 13]);
+      expect(frames[0].snapshot.round.players.every((p: any) => Array.isArray(p.hand) && p.hand.length >= 13)).toBe(true);
+      for (let i = 0; i < frames.length; i++) {
+        expect(frames[i].snapshot.round.players).toHaveLength(4);
+        expect(typeof frames[i].snapshot.stage).toBe('string');
+        if (i > 0) {
+          // Consecutive duplicate board states are collapsed by the replay endpoint.
+          expect(JSON.stringify(frames[i].snapshot)).not.toBe(JSON.stringify(frames[i - 1].snapshot));
+        }
+        expect(frames[i].seq).toBeGreaterThan(frames[i - 1]?.seq ?? 0);
+      }
+      const replayRoundEnd = frames.find((f) => f.type === 'roundEnd');
+      expect(replayRoundEnd).toBeTruthy();
+      expect(replayRoundEnd.snapshot.stage).toBe('roundEnded');
+      expect(replayRoundEnd.snapshot.roundResult).toBeTruthy();
+      expect(replayRoundEnd.snapshot.round.players.some((p: any) => p.hand.length >= 13)).toBe(true);
+      expect(frames[frames.length - 1].type).toBe('matchEnd');
+      expect(frames[frames.length - 1].snapshot.finalResult).toBeTruthy();
+
+      // Only participants (or admins) may read the replay.
+      const outsider = await registerUser('replay_outsider', '路人');
+      const deniedReplay = await api(`/api/matches/${match.id}/replay`, 'GET', undefined, outsider.token);
+      expect(deniedReplay.status).toBe(403);
 
       // Rematch should immediately start a fresh East 1 hand with reset points.
       const fresh = waitFor<GamePush>(

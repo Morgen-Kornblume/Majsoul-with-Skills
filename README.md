@@ -1,7 +1,7 @@
 # 雀魂演武场 · 立直麻将网页版
 
 复刻雀魂麻将「段位场」基础规则的可联机网页麻将：**纯浏览器游玩，无需安装任何应用**。  
-玩家注册 / 登录（或游客登录）后即可创建四人 / 三人房间、设置房间密码与是否允许观战、邀请好友或由电脑补齐座位；支持大厅一键加入等待中房间、实时观战、流局满贯，多人房间支持「每回合基础思考时间 + 每人全局额外思考时间」（默认 10s + 30s），并把每场对局的**牌谱与完整行为日志**持久化到 MySQL。
+玩家注册 / 登录（或游客登录）后即可创建四人 / 三人房间、设置房间密码与是否允许观战、邀请好友或由电脑补齐座位；支持大厅一键加入等待中房间、实时观战、流局满贯，多人房间支持「每回合基础思考时间 + 每人全局额外思考时间」（默认 10s + 30s），并把每场对局的**牌谱、逐帧回放与完整行为日志**持久化到 MySQL；注册玩家可回看自己之前的对局回放。
 
 > 本项目为学习与技术演示用途的非官方项目，与雀魂官方无关；未使用官方图片、字体或音频素材，麻将牌面、牌背与界面均为程序绘制。
 
@@ -49,7 +49,7 @@ backend 容器（node:24-alpine）
 db 容器（mysql:8.4）
    ├── users / sessions            账号、scrypt 密码哈希、会话
    ├── behavior_logs               登录与用户行为审计日志
-   └── matches / match_players / match_events  牌谱与逐局行动日志
+   └── matches / match_players / match_events / match_replay_frames  牌谱、逐局行动日志与回放快照
 ```
 
 ### 默认管理员账号
@@ -96,7 +96,7 @@ ADMIN_PASSWORD=admin12345
    - 观战者进入与玩家相同的牌桌视图，但**所有玩家手牌均为牌背**、没有操作栏与可点击手牌，只接收公开信息；本局结束后公开手牌。
    - 顶部显示「观战」标记与「退出观战」；结算弹窗中不会出现「继续下一局 / 再来一局」等玩家操作。
 6. 大厅右上角：
-   - **我的牌谱**：列出参与过的对局（管理员可切换全部牌谱）；点开可看终局顺位、每局和牌 / 流局 / 流局满贯的手牌、役种、点数变化与完整行动日志。
+   - **我的牌谱**：列出参与过的对局（管理员可切换全部牌谱）。每场新对局都会保存逐帧回放，可直接点「观看回放」进入回放播放器；点「查看牌谱」可看终局顺位、每局和牌 / 流局 / 流局满贯的手牌、役种、点数变化与完整行动日志。回放播放器支持播放 / 暂停（空格）、上一手 / 下一手（← / →）、拖动进度条、0.5x / 1x / 2x / 4x 倍速、跳到上一局末 / 下一局末 / 终局，以及切换回放视角；Esc 关闭。
    - **行为日志**：普通玩家查看自己的登录、房间、牌局操作、查看牌谱等日志；管理员可按用户名与行为类型查询全部日志，点击任意一行展开完整 JSON 详情、IP 与 UA。
    - **退出登录**：服务端吊销当前会话。
 
@@ -207,19 +207,24 @@ ADMIN_PASSWORD=admin12345
 - 观战：`spectator_join` / `spectator_join_failed`（未开启 / 密码错误 / 不存在）、`spectator_leave`
 - 牌局：`game_discard`、`game_call`、`game_pass`、`game_tsumo`、`game_ankan`、`game_kakan`、`game_kita`、`game_kyushu`、`game_ready`
 - 思考超时：`turn_timeout`（记录房间、座位、局数与自动动作，如自动摸切 / 自动跳过）
-- 牌谱：`match_finished`（含 matchId、顺位、精算点）、`replay_viewed`
+- 牌谱：`match_finished`（含 matchId、顺位、精算点）、`replay_viewed`（查看牌谱或打开回放时记录，回放记录 `mode: 'playback'`）
 
 查询接口 `GET /api/logs`：普通用户强制仅返回本人记录；管理员可通过 `scope=all&username=&action=&userId=&limit=&offset=` 查询全部用户日志。前端「行为日志」弹窗提供相同能力与详情展开。
 
-### 牌谱（`matches` / `match_players` / `match_events`）
+### 牌谱与回放（`matches` / `match_players` / `match_events` / `match_replay_frames`）
 
 - 对局开始时在内存中构建牌谱草稿，记录：`matchStart`、每个 `handStart`、玩家的每个动作（`discard / call / pass / tsumo / ankan / kakan / kita / kyushu / ready`）、每个 `roundEnd`（完整结算视图，含和了手牌 / 役种 / 点数变化 / 流局公开手牌，流局满贯也会记录）与 `matchEnd`（终局顺位）。
-- 终局时在一个数据库事务中写入 `matches`（规则、起止时间、终局摘要）、`match_players`（座位、账号、最终点数、顺位、马点、精算点）与 `match_events`（递增 `seq`、局上下文、摘要、JSON 载荷）。
+- 终局时在一个数据库事务中写入 `matches`（规则、起止时间、终局摘要）、`match_players`（座位、账号、最终点数、顺位、马点、精算点）、`match_events`（递增 `seq`、局上下文、摘要、JSON 载荷）以及 `match_replay_frames`（逐帧全信息快照）。
+- **逐帧回放快照**：每当牌桌状态发生变化（`handStart`、每个玩家动作后的新状态、`roundEnd`、`matchEnd`），服务端把全信息桌面写入 `match_replay_frames.snapshot_json`，包括：牌局阶段、局数 / 本场 / 供托 / 庄家 / 当前行动座位、剩余牌山、宝牌指示牌、杠数、四家点数 / 门风 / 亲家 / 立直 / 一发 / 振听状态、**全部玩家的完整手牌**、牌河（含立直宣言牌与被鸣标记）、副露、拔北、和牌 / 流局结果与终局顺位。结算时使用公开后的手牌（含和了牌），和了牌会在回放中高亮。
+- `GET /api/matches/:id/replay` 返回按 `seq` 排序的回放帧；连续相同桌面快照（例如和牌动作后紧接 `roundEnd` / `matchEnd`）会自动合并为最后一帧并保留更完整的标签与摘要。回放接口同样仅对参与者与管理员开放，访问时记录 `replay_viewed`（`mode: 'playback'`）。
+- 回放播放器（前端 `ReplayModal`）：4 人 / 3 人桌面按当前视角玩家在下方排布，四家手牌全部明牌展示；可播放 / 暂停、逐手步进、拖动时间轴、0.5x–4x 倍速、跳到上一局末 / 下一局末 / 终局、循环切换视角；当前帧显示行动标签、完整摘要、和牌结果（役种与点数）以及终局顺位。
+- **兼容旧牌谱**：在该功能上线前录制、没有回放帧的牌谱仍可查看逐局结果与行动日志；点击回放时会提示暂无逐帧回放。本仓库验证时已清理测试数据，之后新产生的对局均带完整回放。
 - 查询接口：
   - `GET /api/matches?scope=me|all&limit=&offset=`（非管理员强制 `me`；管理员可 `all`）
-  - `GET /api/matches/:id`（仅参与者或管理员可读）
+  - `GET /api/matches/:id`（仅参与者或管理员可读；返回终局、逐局结果、行动日志与 `hasReplay`，不返回体积较大的快照）
+  - `GET /api/matches/:id/replay`（仅参与者或管理员可读；返回牌谱摘要与逐帧快照）
   - `GET /api/auth/me` 返回用户信息与统计（对局数、一位数、胜率、平均顺位、最佳精算点）
-- 前端「我的牌谱」提供列表与详情：终局顺位、逐局和牌 / 流局 / 流局满贯手牌与役种、点数变化、完整行动日志（可展开）。
+- 前端「我的牌谱」提供列表、详情与回放：列表可直接「观看回放」或「查看牌谱」；详情页也可进入回放。
 
 ### REST API 摘要
 
@@ -234,7 +239,8 @@ ADMIN_PASSWORD=admin12345
 | GET | `/api/auth/me` | 当前用户 + 战绩统计（Bearer） |
 | GET | `/api/logs` | 行为日志查询（普通用户仅本人，管理员可查全部） |
 | GET | `/api/matches` | 牌谱列表（普通用户仅参与过的对局） |
-| GET | `/api/matches/:id` | 牌谱详情（参与者 / 管理员） |
+| GET | `/api/matches/:id` | 牌谱详情（参与者 / 管理员；不含快照） |
+| GET | `/api/matches/:id/replay` | 逐帧回放数据（参与者 / 管理员） |
 
 Socket.IO 事件：`lobby:list / lobby:rooms`、`room:create / join / quickStart / quickJoin / spectate / addBot / removeBot / start / rematch / updateSettings / leave`、`game:action`、`room:state`、`game:state`、`room:kicked`、`match:recorded`。
 
@@ -247,13 +253,13 @@ backend/                      TypeScript 后端（Node 24 + Express + Socket.IO 
   src/
     db.ts                     MySQL 连接池、重试、建表（users/sessions/behavior_logs/matches/...）
     auth.ts                   scrypt 密码、会话令牌、登录 API 逻辑、行为日志、scrypt 房间密码工具
-    history.ts                牌谱草稿 / 事件记录 / 事务写入 / 牌谱与统计查询
+    history.ts                牌谱草稿 / 事件与回放快照写入 / 牌谱、回放与统计查询
     tiles.ts                  牌定义、赤宝牌、宝牌映射、牌山构建、洗牌
     hand.ts                   标准型 / 七对子 / 国士牌型枚举、听牌、向听数
     scoring.ts                役种判定、符数、点数上限、支付、流局满贯、宝牌 / 里宝牌 / 拔北 / 赤宝牌
     game.ts                   对局状态机：摸打、鸣牌窗口、立直、杠、拔北、流局满贯、流局、连庄、终局
     bot.ts                    电脑玩家启发式 AI
-    view.ts                   按座位 / 观战生成脱敏视图
+    view.ts                   按座位 / 观战生成脱敏视图；生成回放用全信息快照
     rooms.ts                  房间、大厅、密码、观战、一键加入、思考计时、计时器、机器人驱动、断线重连、牌谱采集
     server.ts / index.ts      REST + Socket.IO 入口（含 token 鉴权中间件）
   test/                       55 项 Vitest 测试（含真实 MySQL 集成测试）
@@ -267,7 +273,8 @@ frontend/                     React 18 + Vite + TypeScript 纯静态网页
     components/Tile.tsx           程序化绘制 2D 麻将牌
     components/GameTable.tsx      牌桌（玩家 / 观战视角）、操作栏、牌谱抽屉
     components/ResultModal.tsx    本局结算 / 流局公开 / 流局满贯 / 终局顺位 / 观战只读
-    components/HistoryModal.tsx   我的牌谱 / 全部牌谱 / 牌谱详情
+    components/HistoryModal.tsx   我的牌谱 / 全部牌谱 / 牌谱详情 / 回放入口
+    components/ReplayModal.tsx    逐帧回放播放器（播放控制、倍速、时间轴、视角切换、全明牌桌面）
     components/LogsModal.tsx      行为日志查询与详情
     socket.ts / types.ts / lib/tiles.ts / styles.css
   nginx.conf                  SPA 静态托管 + Socket.IO / API 反向代理
@@ -316,6 +323,7 @@ npm run build              # 后端 tsup + 前端 tsc & vite build
 - 定向规则：无吃（三人）、永久振听、双响与供托归属、两立直 + 一发 + 里宝牌、暗杠、拔北、抢北、抢杠、流局罚符与连庄、**流局满贯（单人 / 庄家 / 多家 / 被鸣牌取消 / 三人自摸损）**、和了止、南入、加时结束、上限强制结算、击飞、同点顺位、终局供托。
 - 整场模拟：多随机种子下四人东风 / 半庄、三人东风 / 半庄机器人完整对局，点数守恒 100,000 / 105,000。
 - 账号与 API：注册 / 重复用户名 / 参数校验、登录成功与失败、退出吊销、游客登录、`/me` 战绩；行为日志的本人可见与管理员全量 / 筛选；牌谱列表、详情、参与者 / 管理员权限控制、统计更新、查看牌谱日志。
+- 回放：完整对局落库后生成逐帧全信息快照；首帧为 `handStart`（庄家 14 张 / 闲家 13 张、牌山 69 张、宝牌指示牌）；相邻快照不重复；包含 `roundEnd`（手牌 / 役种 / 点数结果）与 `matchEnd`（终局顺位）；普通牌谱详情不夹带快照；非参与者读取回放返回 403；无快照的旧牌谱回放接口返回空帧。
 - 联机：带登录态的建房 / 加入 / 补电脑 / 开局 / 手牌脱敏、单人完整东风战 + 牌谱落库 + 再来一局、断线重连、**房间密码（加入 / 观战 / 错误密码 / 设置）**、**一键加入跳过带密码房间与成功匹配**、**观战只读与房主关闭观战踢出**。
 - 思考时间：默认值 `10s+30s` 与范围校验、等待室修改、单人不启用；基础超时自动进入额外阶段、额外耗尽自动摸切并记录 `turn_timeout`；部分消耗仅扣除实际使用的额外时间并保留剩余额度。
 
@@ -347,7 +355,7 @@ npm run build              # 后端 tsup + 前端 tsc & vite build
 ## 当前边界（基线范围）
 
 - 房间与进行中的对局仍是**内存态**：重启后端会丢失未完成的对局与房间；已完成的牌谱、账号、会话、行为日志保存在 MySQL 数据卷中，重启后保留。
-- 牌谱为**结构化对局记录**（终局、逐局结果、完整行动日志与和牌手牌 / 役种），不是逐帧可视化回放播放器。
+- 回放为**逐动作全信息快照**（每次桌面状态变化一帧），不是视频；在回放功能上线前录制的旧牌谱没有逐帧帧数据，只能查看结构化牌谱详情与行动日志；上线后完成的对局均支持逐帧回放。
 - 管理员账号由环境变量在启动时创建；修改 `ADMIN_PASSWORD` 不会覆盖已存在账号的旧密码，如需重置请直接操作数据库或更换用户名。
 - 无公开匹配队列、排位 PT / 段位升降级、好友系统、聊天 / 表情、语音；观战为实时桌面视角，不支持弹幕或复盘控制条。
 - 规则边界：未实现包牌（责任支付）、人和与地方古役；流局满贯按雀魂「按流局处理」实现。

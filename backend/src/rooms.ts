@@ -6,7 +6,7 @@ import { appendReplayEvent, createMatchDraft } from './history';
 import type { GameRules, MatchLength, PlayerCount, Tile } from './types';
 import { MahjongGame, type FinalResultView, type GameAction, type RoundResultView, type RoundState } from './game';
 import { chooseBotAction } from './bot';
-import { serializeGame, type GameStateView } from './view';
+import { serializeGame, serializeReplaySnapshot, type GameStateView } from './view';
 import { isOrphan, kindOf, roundLabel } from './tiles';
 
 export interface ServerConfig {
@@ -1265,7 +1265,7 @@ export class RoomManager {
     if (!result.ok) return { ok: false, error: result.error ?? '操作失败' };
     this.consumeExtraTime(room, seat);
 
-    this.recordReplayAction(room, seat, action, beforeCtx);
+    this.recordReplayAction(room, seat, action, beforeCtx, Boolean(result.changed));
     this.logUser(socket, `game_${action.type}`, {
       roomId: room.id,
       round: beforeCtx.roundWind != null ? roundLabel(beforeCtx.roundWind, beforeCtx.handNumber ?? 1) : null,
@@ -1310,7 +1310,7 @@ export class RoomManager {
         });
       }
     }
-    this.recordReplayAction(room, seat, action, beforeCtx);
+    this.recordReplayAction(room, seat, action, beforeCtx, Boolean(res.changed));
     if (res.changed) this.afterTransition(room);
     else this.emitGameStates(room);
     return true;
@@ -1467,6 +1467,7 @@ export class RoomManager {
     seat: number,
     action: GameAction,
     before: { roundWind: number | null; handNumber: number | null; honba: number | null; logs: string[] },
+    changed: boolean,
   ): void {
     const draft = room.replay;
     const game = room.game;
@@ -1483,6 +1484,10 @@ export class RoomManager {
       const newLogs = diffLogs(before.logs, afterLogs);
       summary = newLogs.length > 0 ? newLogs.join('；') : `${playerName} ${action.type}`;
     }
+    // Only capture full-info replay snapshots when the board actually changed.
+    // 'ready' that advances the hand would otherwise snapshot the next hand under the old seq;
+    // the following handStart event captures that new hand instead.
+    const snapshot = changed && action.type !== 'ready' ? serializeReplaySnapshot(game) : undefined;
     appendReplayEvent(draft, {
       roundWind: before.roundWind,
       handNumber: before.handNumber,
@@ -1491,6 +1496,7 @@ export class RoomManager {
       seat,
       summary,
       payload: { action },
+      snapshot,
     });
   }
 
@@ -1520,6 +1526,7 @@ export class RoomManager {
             points: game.players[p.seat].points,
           })),
         },
+        snapshot: serializeReplaySnapshot(game),
       });
     }
 
@@ -1534,6 +1541,7 @@ export class RoomManager {
         seat: null,
         summary: r.result.message,
         payload: r.result,
+        snapshot: serializeReplaySnapshot(game),
       });
     }
 
@@ -1547,6 +1555,7 @@ export class RoomManager {
         seat: null,
         summary: `对局结束：${game.finalResult.reason}`,
         payload: { finalResult: game.finalResult },
+        snapshot: serializeReplaySnapshot(game),
       });
       void this.persistMatch(room, draft, game.finalResult);
     }

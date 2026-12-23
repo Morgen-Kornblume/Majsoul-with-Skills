@@ -263,6 +263,25 @@ export async function buildServer(partial: Partial<ServerConfig> = {}, deps: Bui
     }),
   );
 
+  app.get(
+    '/api/matches/:id/replay',
+    asyncRoute(async (req, res) => {
+      const user = await requireUser(req, res);
+      if (!user) return;
+      const id = Number(req.params.id);
+      if (!Number.isInteger(id) || id <= 0) throw new HttpError(400, '牌谱编号无效');
+      const out = await history.getReplay(id, { id: user.id, role: user.role });
+      void auth.logBehavior({
+        userId: user.id,
+        username: user.username,
+        action: 'replay_viewed',
+        detail: { matchId: id, mode: 'playback' },
+        ...clientMeta(req),
+      });
+      res.json({ ok: true, ...out });
+    }),
+  );
+
   app.use('/api', (_req, res) => {
     res.status(404).json({ ok: false, error: 'Not found' });
   });

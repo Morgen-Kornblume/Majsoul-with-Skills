@@ -3,6 +3,7 @@ import {
   MahjongGame,
   type AvailableActions,
   type FinalResultView,
+  type RevealedHand,
   type RoundResultView,
 } from './game';
 import { kindOf, roundLabel, sortTiles } from './tiles';
@@ -288,4 +289,121 @@ export function serializeGame(game: MahjongGame, mySeat: number, opts: ViewOptio
 
 export function kindOfTile(tile: Tile): number {
   return kindOf(tile);
+}
+
+// ------------------------------------------------------------------
+// Full-information replay snapshots (accessible only via replay API)
+// ------------------------------------------------------------------
+
+export interface ReplaySnapshotPlayer {
+  seat: number;
+  name: string;
+  isBot: boolean;
+  points: number;
+  wind: number;
+  dealer: boolean;
+  riichi: boolean;
+  doubleRiichi: boolean;
+  ippatsu: boolean;
+  tempFuriten: boolean;
+  riichiFuriten: boolean;
+  hand: Tile[];
+  melds: ClientMeldView[];
+  discards: ClientDiscardView[];
+  kita: Tile[];
+  waits: number[];
+  tenpai: boolean;
+}
+
+export interface ReplaySnapshotRound {
+  roundWind: number;
+  handNumber: number;
+  honba: number;
+  riichiSticks: number;
+  dealer: number;
+  turn: number;
+  doraIndicators: Tile[];
+  kanCount: number;
+  remainingLive: number;
+  players: ReplaySnapshotPlayer[];
+  lastDiscard: { seat: number; tile: Tile } | null;
+  roundLabel: string;
+  phase: 'discard' | 'calls' | 'ended';
+}
+
+export interface ReplaySnapshot {
+  stage: GameStage;
+  round: ReplaySnapshotRound | null;
+  roundResult: RoundResultView | null;
+  finalResult: FinalResultView | null;
+}
+
+export function serializeReplaySnapshot(game: MahjongGame): ReplaySnapshot {
+  const r = game.round;
+  const stage = getGameStage(game);
+  if (!r) {
+    return { stage, round: null, roundResult: null, finalResult: game.finalResult };
+  }
+  const n = game.playerCount;
+  const revealed = new Map<number, RevealedHand>();
+  if (r.result) {
+    for (const rev of r.result.revealed) revealed.set(rev.seat, rev);
+  }
+
+  const players: ReplaySnapshotPlayer[] = r.players.map((p) => {
+    const wind = (p.seat - r.dealer + n) % n;
+    const rev = revealed.get(p.seat);
+    return {
+      seat: p.seat,
+      name: game.players[p.seat].name,
+      isBot: game.players[p.seat].isBot,
+      points: game.players[p.seat].points,
+      wind,
+      dealer: p.seat === r.dealer,
+      riichi: p.riichi,
+      doubleRiichi: p.doubleRiichi,
+      ippatsu: p.ippatsu,
+      tempFuriten: p.tempFuriten,
+      riichiFuriten: p.riichiFuriten,
+      hand: rev ? sortTiles(rev.hand) : sortTiles(p.concealed),
+      melds: p.melds.map((m) => ({
+        type: m.type,
+        tiles: [...m.tiles],
+        kind: m.kind,
+        from: m.from,
+        calledTile: m.calledTile,
+      })),
+      discards: p.discards.map((d) => ({
+        tile: d.tile,
+        tsumogiri: d.tsumogiri,
+        riichi: d.riichi,
+        called: d.called,
+        calledBy: d.calledBy,
+      })),
+      kita: [...p.kita],
+      waits: rev ? [...rev.waits] : [],
+      tenpai: rev ? rev.tenpai : false,
+    };
+  });
+
+  return {
+    stage,
+    round: {
+      roundWind: r.roundWind,
+      handNumber: r.handNumber,
+      honba: r.honba,
+      riichiSticks: game.riichiSticks,
+      dealer: r.dealer,
+      turn: r.turn,
+      doraIndicators: [...r.doraIndicators],
+      kanCount: r.kanCount,
+      remainingLive: r.liveWall.length,
+      players,
+      lastDiscard: r.lastDiscard ? { ...r.lastDiscard } : null,
+      roundLabel: roundLabel(r.roundWind, r.handNumber),
+      phase: r.phase,
+    },
+    roundResult: r.result ?? null,
+    finalResult: game.finalResult,
+  };
 }

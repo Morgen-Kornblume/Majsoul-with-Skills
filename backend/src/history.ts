@@ -2,6 +2,7 @@ import type { PoolConnection, RowDataPacket } from 'mysql2/promise';
 import type { Database } from './db';
 import { HttpError } from './auth';
 import type { FinalResultView, RoundResultView } from './game';
+import type { ReplaySnapshot } from './view';
 import type { GameRules, MatchLength, PlayerCount } from './types';
 
 export interface ReplayEvent {
@@ -13,7 +14,20 @@ export interface ReplayEvent {
   seat: number | null;
   summary: string;
   payload?: unknown;
+  snapshot?: ReplaySnapshot;
   createdAt: string;
+}
+
+export interface ReplayFrameView {
+  seq: number;
+  type: string;
+  roundWind: number | null;
+  handNumber: number | null;
+  honba: number | null;
+  seat: number | null;
+  summary: string;
+  createdAt: string;
+  snapshot: ReplaySnapshot;
 }
 
 export interface MatchSeatOwner {
@@ -70,6 +84,7 @@ export interface MatchSummary {
   endReason: string;
   roundsPlayed: number;
   eventCount: number;
+  hasReplay: boolean;
   players: MatchPlayerSummary[];
   myResult: { rank: number; points: number; finalScore: number; uma: number } | null;
 }
@@ -127,6 +142,7 @@ export function appendReplayEvent(
     seat: event.seat,
     summary: event.summary.slice(0, 250),
     payload: event.payload,
+    snapshot: event.snapshot,
     createdAt: event.createdAt ?? new Date().toISOString(),
   };
   draft.events.push(full);
@@ -167,6 +183,7 @@ interface MatchRow extends RowDataPacket {
   rounds_played: number;
   event_count: number;
   final_result_json: string;
+  has_replay?: number;
 }
 
 interface MatchPlayerRow extends RowDataPacket {
@@ -192,6 +209,12 @@ interface MatchEventRow extends RowDataPacket {
   summary: string;
   payload_json: string | null;
   created_at: Date;
+}
+
+interface ReplayFrameRow extends RowDataPacket {
+  seq: number;
+  frame_type: string;
+  snapshot_json: string;
 }
 
 export class HistoryService {
@@ -269,6 +292,20 @@ export class HistoryService {
           params,
         );
       }
+
+      // Full-information board snapshots for interactive replay playback.
+      const frames = events.filter((ev) => ev.snapshot !== undefined);
+      for (const part of chunk(frames, 40)) {
+        const placeholders = part.map(() => '(?, ?, ?, ?)').join(', ');
+        const params: unknown[] = [];
+        for (const ev of part) {
+          params.push(matchId, ev.seq, ev.type, JSON.stringify(ev.snapshot));
+        }
+        await conn.query(
+          `INSERT INTO match_replay_frames (match_id, seq, frame_type, snapshot_json) VALUES ${placeholders}`,
+          params,
+        );
+      }
       return matchId;
     });
   }
@@ -277,9 +314,10 @@ export class HistoryService {
     if (ids.length === 0) return [];
     const placeholders = ids.map(() => '?').join(',');
     const matchRows = await this.db.query<MatchRow[]>(
-      `SELECT id, room_code, player_count, match_length, started_at, ended_at, final_round_label, end_reason_code,
-              end_reason, rounds_played, event_count, final_result_json
-       FROM matches WHERE id IN (${placeholders})`,
+      `SELECT m.id, m.room_code, m.player_count, m.match_length, m.started_at, m.ended_at, m.final_round_label,
+              m.end_reason_code, m.end_reason, m.rounds_played, m.event_count, m.final_result_json,
+              EXISTS(SELECT 1 FROM match_replay_frames rf WHERE rf.match_id = m.id) AS has_replay
+       FROM matches m WHERE m.id IN (${placeholders})`,
       ids,
     );
     const playerRows = await this.db.query<MatchPlayerRow[]>(
@@ -320,6 +358,7 @@ export class HistoryService {
         endReason: m.end_reason ?? '',
         roundsPlayed: Number(m.rounds_played),
         eventCount: Number(m.event_count),
+        hasReplay: Boolean(Number(m.has_replay)),
         players,
         myResult: mine
           ? { rank: mine.rank, points: mine.points, finalScore: mine.finalScore, uma: mine.uma }
@@ -399,6 +438,47 @@ export class HistoryService {
       createdAt: iso(ev.created_at),
     }));
     return { ...summary, finalResult, events };
+  }
+
+  async getReplay(
+    matchId: number,
+    viewer: { id: number; role: 'user' | 'admin' },
+  ): Promise<{ match: MatchDetail; frames: ReplayFrameView[] }> {
+    const detail = await this.getMatchDetail(matchId, viewer);
+    if (!detail.hasReplay) return { match: detail, frames: [] };
+    const rows = await this.db.query<ReplayFrameRow[]>(
+      'SELECT seq, frame_type, snapshot_json FROM match_replay_frames WHERE match_id = ? ORDER BY seq ASC',
+      [matchId],
+    );
+    const evBySeq = new Map(detail.events.map((e) => [e.seq, e]));
+    const frames: ReplayFrameView[] = [];
+    let lastJson: string | null = null;
+    for (const row of rows) {
+      const snapshot = parseJson<ReplaySnapshot | null>(row.snapshot_json, null);
+      if (!snapshot) continue;
+      const seq = Number(row.seq);
+      const ev = evBySeq.get(seq);
+      const meta = {
+        seq,
+        type: ev?.type ?? row.frame_type,
+        roundWind: ev?.roundWind ?? snapshot.round?.roundWind ?? null,
+        handNumber: ev?.handNumber ?? snapshot.round?.handNumber ?? null,
+        honba: ev?.honba ?? snapshot.round?.honba ?? null,
+        seat: ev?.seat ?? null,
+        summary: ev?.summary ?? '',
+        createdAt: ev?.createdAt ?? new Date().toISOString(),
+      };
+      if (lastJson !== null && row.snapshot_json === lastJson && frames.length > 0) {
+        // The board did not change between two events (e.g. win action followed by roundEnd/matchEnd).
+        // Keep the later event's richer label/summary on the same visual frame.
+        const last = frames[frames.length - 1];
+        Object.assign(last, meta);
+        continue;
+      }
+      lastJson = row.snapshot_json;
+      frames.push({ ...meta, snapshot });
+    }
+    return { match: detail, frames };
   }
 
   async getUserStats(userId: number): Promise<UserStats> {

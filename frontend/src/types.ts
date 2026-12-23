@@ -327,6 +327,7 @@ export interface MatchSummary {
   endReason: string;
   roundsPlayed: number;
   eventCount: number;
+  hasReplay: boolean;
   players: MatchPlayerSummary[];
   myResult: { rank: number; points: number; finalScore: number; uma: number } | null;
 }
@@ -346,6 +347,61 @@ export interface MatchEventView {
 export interface MatchDetail extends MatchSummary {
   finalResult: FinalResultView;
   events: MatchEventView[];
+}
+
+export interface ReplaySnapshotPlayer {
+  seat: number;
+  name: string;
+  isBot: boolean;
+  points: number;
+  wind: number;
+  dealer: boolean;
+  riichi: boolean;
+  doubleRiichi: boolean;
+  ippatsu: boolean;
+  tempFuriten: boolean;
+  riichiFuriten: boolean;
+  hand: Tile[];
+  melds: ClientMeldView[];
+  discards: ClientDiscardView[];
+  kita: Tile[];
+  waits: number[];
+  tenpai: boolean;
+}
+
+export interface ReplaySnapshotRound {
+  roundWind: number;
+  handNumber: number;
+  honba: number;
+  riichiSticks: number;
+  dealer: number;
+  turn: number;
+  doraIndicators: Tile[];
+  kanCount: number;
+  remainingLive: number;
+  players: ReplaySnapshotPlayer[];
+  lastDiscard: { seat: number; tile: Tile } | null;
+  roundLabel: string;
+  phase: 'discard' | 'calls' | 'ended';
+}
+
+export interface ReplaySnapshot {
+  stage: 'discard' | 'calls' | 'roundEnded' | 'matchEnded';
+  round: ReplaySnapshotRound | null;
+  roundResult: RoundResultView | null;
+  finalResult: FinalResultView | null;
+}
+
+export interface ReplayFrameView {
+  seq: number;
+  type: string;
+  roundWind: number | null;
+  handNumber: number | null;
+  honba: number | null;
+  seat: number | null;
+  summary: string;
+  createdAt: string;
+  snapshot: ReplaySnapshot;
 }
 
 export type GameAction =

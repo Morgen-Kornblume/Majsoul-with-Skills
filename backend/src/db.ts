@@ -123,6 +123,18 @@ export const SCHEMA_STATEMENTS: string[] = [
     KEY idx_match_events_match (match_id),
     CONSTRAINT fk_match_events_match FOREIGN KEY (match_id) REFERENCES matches (id) ON DELETE CASCADE
   ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+
+  `CREATE TABLE IF NOT EXISTS match_replay_frames (
+    id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+    match_id BIGINT UNSIGNED NOT NULL,
+    seq INT NOT NULL,
+    frame_type VARCHAR(40) NOT NULL,
+    snapshot_json LONGTEXT NOT NULL,
+    PRIMARY KEY (id),
+    UNIQUE KEY uq_replay_frame_seq (match_id, seq),
+    KEY idx_replay_frames_match (match_id),
+    CONSTRAINT fk_replay_frames_match FOREIGN KEY (match_id) REFERENCES matches (id) ON DELETE CASCADE
+  ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
 ];
 
 function sleep(ms: number): Promise<void> {
