@@ -5,11 +5,12 @@ import { apiRequest } from '../socket';
 interface AuthScreenProps {
   onAuthed: (token: string, user: AuthUser, stats?: UserStats) => void;
   notice?: string | null;
+  onOpenSkillGuide: () => void;
 }
 
 type Mode = 'login' | 'register';
 
-export default function AuthScreen({ onAuthed, notice }: AuthScreenProps) {
+export default function AuthScreen({ onAuthed, notice, onOpenSkillGuide }: AuthScreenProps) {
   const [mode, setMode] = useState<Mode>('login');
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
@@ -91,6 +92,9 @@ export default function AuthScreen({ onAuthed, notice }: AuthScreenProps) {
           </div>
         </div>
         <div className="topbar-right">
+          <button type="button" className="ghost-btn small" onClick={onOpenSkillGuide}>
+            技能说明
+          </button>
           <span className="conn-pill">
             <span className="conn-dot" />
             纯网页运行 · 无需安装

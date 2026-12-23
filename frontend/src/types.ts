@@ -23,6 +23,16 @@ export interface GameRules {
   playerCount: PlayerCount;
   length: MatchLength;
   skillMode?: boolean;
+  showSkillsAtStart?: boolean;
+}
+
+export interface SkillActivationView {
+  id: number;
+  seat: number;
+  skill: string;
+  name: string;
+  at: number;
+  durationMs: number;
 }
 
 export interface YakuItem {
@@ -125,6 +135,7 @@ export interface ClientPlayerView {
   waits: number[] | null;
   tenpai: boolean | null;
   skill: string | null;
+  skillRevealed: boolean;
   chainKind?: number | null;
   lockedKinds?: number[] | null;
 }
@@ -293,6 +304,7 @@ export interface GamePush {
   myWaits: number[];
   prompt: SkillPromptView | null;
   promptSeat: number | null;
+  skillActivation: SkillActivationView | null;
   advanceAt: number | null;
   version: number;
   timeControl: TimeControlView;
@@ -437,6 +449,7 @@ export interface ReplaySnapshotPlayer {
   waits: number[];
   tenpai: boolean;
   skill?: string | null;
+  skillRevealed?: boolean;
   chainKind?: number | null;
   copySelection?: Tile[];
   lockedKinds?: number[];

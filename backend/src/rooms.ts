@@ -32,7 +32,7 @@ export const DEFAULT_CONFIG: ServerConfig = {
   port: 3001,
   corsOrigin: '',
   botDelayMs: 650,
-  resultDelayMs: 8000,
+  resultDelayMs: 15000,
   callTimeoutMs: 15000,
   turnTimeoutMs: 30000,
   reconnectGraceMs: 25000,
@@ -115,6 +115,9 @@ interface Room {
   thinkExtraSeconds: number;
   timeState: MatchTimeState | null;
   turnClock: TurnClockState | null;
+  clockDelayTimer: NodeJS.Timeout | null;
+  lastSkillActivationId: number;
+  animationPauseUntil: number;
   phase: RoomPhase;
   game: MahjongGame | null;
   replay: MatchRecordDraft | null;
@@ -466,7 +469,10 @@ export class RoomManager {
     const len = payload.length;
     if (len !== 'east' && len !== 'south') throw new HttpError(400, '场次只能是东风战或半庄战');
     const rules: GameRules = { playerCount: pc as PlayerCount, length: len as MatchLength };
-    if (payload.skillMode === true) rules.skillMode = true;
+    if (payload.skillMode === true) {
+      rules.skillMode = true;
+      if (payload.showSkillsAtStart === false) rules.showSkillsAtStart = false;
+    }
     return rules;
   }
 
@@ -492,6 +498,9 @@ export class RoomManager {
       thinkExtraSeconds,
       timeState: null,
       turnClock: null,
+      clockDelayTimer: null,
+      lastSkillActivationId: 0,
+      animationPauseUntil: 0,
       phase: 'waiting',
       game: null,
       replay: null,
@@ -809,6 +818,8 @@ export class RoomManager {
 
   private resetMatchClock(room: Room): void {
     this.clearTurnClock(room);
+    room.lastSkillActivationId = 0;
+    room.animationPauseUntil = 0;
     const n = room.rules.playerCount;
     const humanSeats = new Set<number>();
     room.players.forEach((p, seat) => {
@@ -824,12 +835,28 @@ export class RoomManager {
     };
   }
 
+  private clearClockDelay(room: Room): void {
+    if (room.clockDelayTimer) clearTimeout(room.clockDelayTimer);
+    room.clockDelayTimer = null;
+  }
+
   private clearTurnClock(room: Room): void {
     const clock = room.turnClock;
     if (clock) {
       for (const t of clock.timers) clearTimeout(t);
     }
     room.turnClock = null;
+    this.clearClockDelay(room);
+  }
+
+  private syncSkillActivation(room: Room): void {
+    const act = room.game?.round?.skillActivation;
+    if (!act) return;
+    if (act.id === room.lastSkillActivationId) return;
+    room.lastSkillActivationId = act.id;
+    // Include a small network/client buffer so the think timer never starts before the animation finishes.
+    const duration = Math.max(0, act.durationMs || 0) + 200;
+    if (duration > 0) room.animationPauseUntil = Math.max(room.animationPauseUntil, Date.now() + duration);
   }
 
   private timeControlView(room: Room): TimeControlView {
@@ -916,6 +943,7 @@ export class RoomManager {
     if (room.game) throw new HttpError(409, '对局开始后不能修改房间设置');
     const p = payload as Record<string, unknown>;
     let allowChanged: boolean | null = null;
+    let showSkillsChanged: boolean | null = null;
     let passwordChanged = false;
     const nextBase = parseThinkSeconds(p.thinkBaseSeconds, room.thinkBaseSeconds, 'base');
     const nextExtra = parseThinkSeconds(p.thinkExtraSeconds, room.thinkExtraSeconds, 'extra');
@@ -935,11 +963,24 @@ export class RoomManager {
     room.passwordHash = nextPasswordHash;
     room.thinkBaseSeconds = nextBase;
     room.thinkExtraSeconds = nextExtra;
+    if (room.rules.skillMode && typeof p.showSkillsAtStart === 'boolean') {
+      const nextShow = p.showSkillsAtStart;
+      const prevShow = room.rules.showSkillsAtStart !== false;
+      if (nextShow !== prevShow) {
+        showSkillsChanged = nextShow;
+        const nextRules: GameRules = { ...room.rules };
+        if (nextShow) delete nextRules.showSkillsAtStart;
+        else nextRules.showSkillsAtStart = false;
+        room.rules = nextRules;
+      }
+    }
     room.lastActivity = Date.now();
     this.logUser(socket, 'room_settings_updated', {
       roomId: room.id,
       allowSpectators: room.allowSpectators,
       allowChanged,
+      showSkillsChanged,
+      showSkillsAtStart: room.rules.showSkillsAtStart !== false,
       passwordChanged,
       hasPassword: Boolean(room.passwordHash),
       thinkBaseSeconds: room.thinkBaseSeconds,
@@ -1379,6 +1420,7 @@ export class RoomManager {
     }
 
     this.recordTransition(room);
+    this.syncSkillActivation(room);
     // Drive before emitting so the active turn clock (think time) is included in the pushed state.
     if (room.phase === 'playing' && game) this.drive(room);
     this.emitRoomState(room);
@@ -1401,6 +1443,7 @@ export class RoomManager {
 
     const version = room.version;
     const botDelay = this.config.botDelayMs + Math.floor(Math.random() * Math.min(200, this.config.botDelayMs * 0.35));
+    const pauseRemaining = Math.max(0, room.animationPauseUntil - Date.now());
 
     if (r.phase === 'prompt') {
       const prompt = r.prompt;
@@ -1415,7 +1458,7 @@ export class RoomManager {
           this.applyAction(room, seat, chooseBotAction(game, seat), 'bot');
         });
       } else {
-        this.scheduleDecision(room, seat, this.config.callTimeoutMs, () => {
+        this.scheduleDecision(room, seat, this.config.callTimeoutMs + pauseRemaining, () => {
           if (room.version !== version) return;
           const cur = game.round;
           if (!cur || cur.phase !== 'prompt' || !cur.prompt || cur.prompt.seat !== seat) return;
@@ -1441,7 +1484,7 @@ export class RoomManager {
             this.applyAction(room, seat, chooseBotAction(game, seat), 'bot');
           });
         } else {
-          this.scheduleDecision(room, seat, this.config.callTimeoutMs, () => {
+          this.scheduleDecision(room, seat, this.config.callTimeoutMs + pauseRemaining, () => {
             if (room.version !== version) return;
             const cur = game.round;
             if (!cur || cur.phase !== 'calls' || !cur.pending) return;
@@ -1464,10 +1507,25 @@ export class RoomManager {
       });
     } else if (room.timeState?.enabled) {
       // Multi-human rooms: base think time + per-player global extra time pool.
-      this.startTurnClock(room, seat, version);
+      // Skill animation time is a grace period before the think clock starts, so it never consumes think time.
+      if (pauseRemaining > 0) {
+        this.clearClockDelay(room);
+        const timer = setTimeout(() => {
+          room.clockDelayTimer = null;
+          if (room.version !== version) return;
+          const cur = game.round;
+          if (!cur || cur.phase !== 'discard' || cur.turn !== seat) return;
+          this.startTurnClock(room, seat, version);
+          this.emitGameStates(room);
+        }, pauseRemaining);
+        timer.unref?.();
+        room.clockDelayTimer = timer;
+      } else {
+        this.startTurnClock(room, seat, version);
+      }
     } else {
       // Solo / human-vs-bots rooms: generous soft auto-discard without consuming extra time.
-      this.scheduleDecision(room, seat, this.config.turnTimeoutMs, () => {
+      this.scheduleDecision(room, seat, this.config.turnTimeoutMs + pauseRemaining, () => {
         if (room.version !== version) return;
         const cur = game.round;
         if (!cur || cur.phase !== 'discard' || cur.turn !== seat) return;

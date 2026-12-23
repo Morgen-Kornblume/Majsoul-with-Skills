@@ -7,6 +7,7 @@ import type {
   RoundPhase,
   RuleConstants,
   ScoreResult,
+  SkillActivationView,
   SkillId,
   SkillPromptChoice,
   SkillPromptTile,
@@ -14,7 +15,7 @@ import type {
   Tile,
   WinCandidate,
 } from './types';
-import { SKILL_IDS, ruleConstants } from './types';
+import { SKILL_ANIMATION_MS, SKILL_IDS, SKILL_NAMES, ruleConstants } from './types';
 import {
   DRAGON_KINDS,
   NORTH_KIND,
@@ -54,6 +55,7 @@ export interface GamePlayerInfo {
   isBot: boolean;
   points: number;
   skill: SkillId | null;
+  skillRevealed: boolean;
 }
 
 export interface RoundPlayerSkillState {
@@ -210,6 +212,7 @@ export interface RoundState {
   wallEndSkillsDone: boolean;
   lastDiscardWasRiichiDeclaration: boolean;
   peekRevealedUra: Tile[];
+  skillActivation: SkillActivationView | null;
   players: RoundPlayerState[];
   turn: number;
   phase: RoundPhase;
@@ -359,6 +362,7 @@ export class MahjongGame {
   readySeats = new Set<number>();
   private rng: () => number;
   private fixedSkills?: (SkillId | null)[];
+  private skillActivationSeq = 0;
 
   constructor(
     rules: GameRules,
@@ -379,20 +383,49 @@ export class MahjongGame {
       isBot: Boolean(p.isBot),
       points: this.constants.startPoints,
       skill: null,
+      skillRevealed: false,
     }));
   }
 
   private assignSkills(): void {
+    const revealInitially = this.rules.showSkillsAtStart !== false;
     if (this.fixedSkills) {
-      for (const p of this.players) p.skill = this.fixedSkills[p.seat] ?? null;
+      for (const p of this.players) {
+        p.skill = this.fixedSkills[p.seat] ?? null;
+        p.skillRevealed = Boolean(p.skill) && revealInitially;
+      }
       return;
     }
     if (!this.rules.skillMode) {
-      for (const p of this.players) p.skill = null;
+      for (const p of this.players) {
+        p.skill = null;
+        p.skillRevealed = false;
+      }
       return;
     }
     const pool = shuffle([...SKILL_IDS], this.rng);
-    for (const p of this.players) p.skill = pool[p.seat] ?? null;
+    for (const p of this.players) {
+      p.skill = pool[p.seat] ?? null;
+      p.skillRevealed = Boolean(p.skill) && revealInitially;
+    }
+  }
+
+  private activateSkill(seat: number, skill?: SkillId | null): void {
+    const r = this.round;
+    if (!r) return;
+    const p = r.players[seat];
+    const sk = skill ?? p?.skill ?? this.players[seat]?.skill ?? null;
+    if (!sk) return;
+    this.players[seat].skillRevealed = true;
+    r.skillActivation = {
+      id: ++this.skillActivationSeq,
+      seat,
+      skill: sk,
+      name: SKILL_NAMES[sk],
+      at: Date.now(),
+      durationMs: SKILL_ANIMATION_MS,
+    };
+    this.pushLog(`${this.seatLabel(seat)} 发动技能：${SKILL_NAMES[sk]}`);
   }
 
   get playerCount(): 3 | 4 {
@@ -405,6 +438,7 @@ export class MahjongGame {
 
   startMatch(): void {
     for (const p of this.players) p.points = this.constants.startPoints;
+    this.skillActivationSeq = 0;
     this.assignSkills();
     this.dealer = 0;
     this.roundWind = 0;
@@ -488,6 +522,7 @@ export class MahjongGame {
       wallEndSkillsDone: false,
       lastDiscardWasRiichiDeclaration: false,
       peekRevealedUra: [],
+      skillActivation: null,
       players: rps,
       turn: this.dealer,
       phase: 'discard',
@@ -565,6 +600,7 @@ export class MahjongGame {
           (res) => {
             const k = Number((res.choice ?? '').split(':')[1]);
             p.skillState.chainKind = k;
+            this.activateSkill(seat);
             this.pushLog(`${this.seatLabel(seat)} 发动铁索连环，选择 ${kindLabel(k)}`);
             run();
           },
@@ -592,6 +628,7 @@ export class MahjongGame {
               const k = kindOf(t);
               r.extraCopies[k] = (r.extraCopies[k] ?? 0) + 1;
             }
+            this.activateSkill(seat);
             this.pushLog(`${this.seatLabel(seat)} 发动多多益善，复制 ${chosen.length} 张牌洗入活牌山`);
             run();
           },
@@ -1203,6 +1240,7 @@ export class MahjongGame {
     r.lastDiscardHoutei = false;
     r.lastDiscardWasRiichiDeclaration = false;
     this.pushLog(`${this.seatLabel(seat)} 发动倒反天罡，将一张牌暗置入牌山最前端`);
+    this.activateSkill(seat, 'reverse');
     this.afterDiscardPassed();
     return { ok: true, changed: true };
   }
@@ -1278,6 +1316,7 @@ export class MahjongGame {
                 }
                 p.concealed = removeOne(p.concealed, giftTile)!;
                 p.skillState.giftUsed = (p.skillState.giftUsed ?? 0) + 1;
+                this.activateSkill(seat, 'gift');
                 this.pushLog(`${this.seatLabel(seat)} 对 ${this.seatLabel(targetSeat)} 发动礼尚往来`);
 
                 const giftRon = this.evaluateRonOption(targetSeat, giftTile, {
@@ -1525,6 +1564,7 @@ export class MahjongGame {
         }
       }
       this.pushLog(`${this.seatLabel(discarder)} 发动守望莱茵：此弃牌不可被吃、碰或明杠`);
+      this.activateSkill(discarder, 'watch');
     }
     return options;
   }
@@ -1910,6 +1950,7 @@ export class MahjongGame {
       pDiscarder.skillState.chainKind === kindOf(r.lastDiscard.tile) &&
       r.liveWall.length > 0
     ) {
+      this.activateSkill(discarder, 'chain');
       this.pushLog(`${this.seatLabel(discarder)} 发动铁索连环，额外摸牌`);
       this.drawFor(discarder, false);
       return;
@@ -1954,6 +1995,7 @@ export class MahjongGame {
         if (res.choice === 'cw' || res.choice === 'ccw') {
           p.skillState.used = true;
           this.rotateRivers(res.choice === 'cw' ? 1 : -1);
+          this.activateSkill(discarder, 'rotate');
           this.pushLog(`${this.seatLabel(discarder)} 发动扭转乾坤（${res.choice === 'cw' ? '顺时针' : '逆时针'}）`);
         }
         cont();
@@ -2003,6 +2045,7 @@ export class MahjongGame {
           return;
         }
         p.skillState.used = true;
+        this.activateSkill(seat, 'absorb');
         if (!this.hasAbsorbableRivers()) {
           this.pushLog(`${this.seatLabel(seat)} 发动吸星大法，但牌河为空，改为正常摸牌`);
           this.drawFor(seat, false);
@@ -2061,6 +2104,7 @@ export class MahjongGame {
     if (lastOwner && r.rinshan.length > 0) {
       r.wallEndSkillsDone = true;
       r.rinshanLoop = { seat: lastOwner.seat, skill: 'last', remaining: null };
+      this.activateSkill(lastOwner.seat, 'last');
       this.pushLog(`${this.seatLabel(lastOwner.seat)} 发动最后一搏`);
       this.drawFor(lastOwner.seat, true);
       return true;
@@ -2088,6 +2132,7 @@ export class MahjongGame {
             const remaining = Math.min(m, r.rinshan.length);
             if (remaining > 0) {
               r.rinshanLoop = { seat: faOwner.seat, skill: 'fa', remaining: remaining - 1 };
+              this.activateSkill(faOwner.seat, 'fa');
               this.pushLog(`${this.seatLabel(faOwner.seat)} 发动恭喜发财，追加 ${remaining} 次岭上摸打`);
               this.drawFor(faOwner.seat, true);
               return;
@@ -2134,8 +2179,10 @@ export class MahjongGame {
       { defaultChoice: 'no' },
       (res) => {
         p.skillState.used = true;
-        if (res.choice === 'yes') this.runPeekSequence(seat, cont);
-        else cont();
+        if (res.choice === 'yes') {
+          this.activateSkill(seat, 'peek');
+          this.runPeekSequence(seat, cont);
+        } else cont();
       },
     );
     return true;
@@ -2256,6 +2303,7 @@ export class MahjongGame {
     const winnerInfos: WinnerInfo[] = [];
     for (const w of wins) {
       const p = r.players[w.seat];
+      if (w.score.skillNote) this.activateSkill(w.seat);
       for (const pay of w.score.payments) {
         this.players[pay.from].points -= pay.amount;
         this.players[w.seat].points += pay.amount;
@@ -2328,6 +2376,7 @@ export class MahjongGame {
         ? candidates[winCandidate]
         : candidates[0];
     const score = candidate.score;
+    if (score.skillNote) this.activateSkill(seat);
     if (absorbRon) {
       const source = r.drawn.fromRiverSeat!;
       this.pushLog(`${this.seatLabel(seat)} 从 ${this.seatLabel(source)} 的牌河吸取并荣和`);
@@ -2430,6 +2479,7 @@ export class MahjongGame {
 
     for (const w of sorted) {
       const p = r.players[w.seat];
+      if (w.score.skillNote) this.activateSkill(w.seat);
       for (const pay of w.score.payments) {
         this.players[pay.from].points -= pay.amount;
         this.players[w.seat].points += pay.amount;
@@ -2534,6 +2584,7 @@ export class MahjongGame {
           if (res.choice === 'yes') {
             this.players[this.dealer].points -= 1500;
             delta[this.dealer] -= 1500;
+            this.activateSkill(this.dealer, 'throne');
             this.pushLog(`${this.seatLabel(this.dealer)} 发动黄金王座，支付 1500 点继续坐庄`);
             finalize(true, r.honba + 1, true);
           } else {
@@ -2678,6 +2729,7 @@ export class MahjongGame {
     this.revealNextDora();
     this.breakIppatsu();
     r.noCallsYet = false;
+    if (k > 0) this.activateSkill(seat, 'fakekan');
     this.pushLog(`${this.seatLabel(seat)} 暗杠 ${kindLabel(kind)}`);
     this.drawFor(seat, true);
   }

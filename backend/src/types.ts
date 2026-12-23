@@ -42,6 +42,19 @@ export interface GameRules {
   playerCount: PlayerCount;
   length: MatchLength;
   skillMode?: boolean;
+  /** Whether skills are visible from the start of a skill-mode match (default true). */
+  showSkillsAtStart?: boolean;
+}
+
+export const SKILL_ANIMATION_MS = 1600;
+
+export interface SkillActivationView {
+  id: number;
+  seat: number;
+  skill: SkillId;
+  name: string;
+  at: number;
+  durationMs: number;
 }
 
 export interface RuleConstants {

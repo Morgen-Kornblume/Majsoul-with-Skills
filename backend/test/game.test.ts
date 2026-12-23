@@ -269,3 +269,36 @@ describe('game engine: turn mechanics', () => {
     expect(ok.ok).toBe(true);
   });
 });
+
+describe('game engine: next-hand readiness', () => {
+  it('requires every human player to ready up while ignoring bots', () => {
+    const game = new MahjongGame(
+      { playerCount: 4, length: 'east' },
+      [
+        { name: 'H1', isBot: false },
+        { name: 'H2', isBot: false },
+        { name: 'B1', isBot: true },
+        { name: 'B2', isBot: true },
+      ],
+      mulberry32(77),
+    );
+    game.startMatch();
+    const first = game.round!;
+    first.phase = 'ended';
+
+    const hostReady = game.markReady(0);
+    expect(hostReady).toMatchObject({ ok: true, advanced: false });
+    expect(game.round).toBe(first);
+    expect(game.readySeats.has(0)).toBe(true);
+
+    const botReady = game.markReady(2);
+    expect(botReady.advanced).toBe(false);
+    expect(game.round).toBe(first);
+
+    const lastHumanReady = game.markReady(1);
+    expect(lastHumanReady).toMatchObject({ ok: true, changed: true, advanced: true });
+    expect(game.round).not.toBe(first);
+    expect(game.round!.phase).not.toBe('ended');
+    expect(game.readySeats.size).toBe(0);
+  });
+});

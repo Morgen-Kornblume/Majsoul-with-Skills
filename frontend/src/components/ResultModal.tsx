@@ -487,20 +487,29 @@ export default function ResultModal({ game, room, busy, onAction, onLeave, onErr
             <div className="result-ready-area">
               <div className="ready-status">
                 已准备 {readyHumans}/{humanPlayers.length}
-                {seconds > 0 && <span> · {seconds} 秒后自动继续</span>}
+                {humanPlayers.length > 1 && <span> · 全员点击后进入下一局</span>}
               </div>
               {myReady ? (
-                <button type="button" className="secondary-btn big" disabled>
-                  {isHost && readyHumans >= humanPlayers.length ? '正在进入下一局…' : '已准备，等待其他玩家…'}
+                <button type="button" className="secondary-btn big ready-waiting-btn" disabled>
+                  {isHost && readyHumans >= humanPlayers.length
+                    ? '正在进入下一局…'
+                    : seconds > 0
+                      ? `已准备 · ${seconds}s 后自动继续`
+                      : '已准备，即将自动继续…'}
                 </button>
               ) : (
                 <button
                   type="button"
-                  className="primary-btn big"
+                  className="primary-btn big ready-next-btn"
                   onClick={() => onAction({ type: 'ready' })}
                   disabled={busy}
                 >
-                  继续下一局
+                  <span>继续下一局</span>
+                  {seconds > 0 && (
+                    <span className="ready-countdown" aria-label={`${seconds} 秒后自动进入下一局`}>
+                      {seconds}s
+                    </span>
+                  )}
                   <span className="btn-arrow">→</span>
                 </button>
               )}

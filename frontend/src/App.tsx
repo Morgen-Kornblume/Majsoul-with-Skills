@@ -16,6 +16,7 @@ import WaitingRoom from './components/WaitingRoom';
 import GameTable from './components/GameTable';
 import HistoryModal from './components/HistoryModal';
 import LogsModal from './components/LogsModal';
+import SkillGuide from './components/SkillGuide';
 
 interface AuthState {
   token: string;
@@ -28,6 +29,7 @@ export default function App() {
   const [authLoading, setAuthLoading] = useState(true);
   const [notice, setNotice] = useState<string | null>(null);
   const [modal, setModal] = useState<'history' | 'logs' | null>(null);
+  const [guideOpen, setGuideOpen] = useState(false);
   const [rooms, setRooms] = useState<LobbyRoomSummary[]>([]);
   const [room, setRoom] = useState<RoomView | null>(null);
   const [game, setGame] = useState<GamePush | null>(null);
@@ -50,6 +52,7 @@ export default function App() {
     setRoom(null);
     setGame(null);
     setModal(null);
+    setGuideOpen(false);
     setConnected(false);
     setNotice(message ?? null);
   }, []);
@@ -184,14 +187,30 @@ export default function App() {
   }
 
   if (!auth) {
-    return <AuthScreen onAuthed={handleAuthed} notice={notice} />;
+    return (
+      <>
+        <AuthScreen
+          onAuthed={handleAuthed}
+          notice={notice}
+          onOpenSkillGuide={() => setGuideOpen(true)}
+        />
+        {guideOpen && <SkillGuide onClose={() => setGuideOpen(false)} />}
+      </>
+    );
   }
 
   let content;
   if (room && room.phase !== 'waiting') {
     if (game && game.roomId === room.id) {
       content = (
-        <GameTable game={game} room={room} connected={connected} onError={showError} onLeave={() => void handleLeave()} />
+        <GameTable
+          game={game}
+          room={room}
+          connected={connected}
+          onError={showError}
+          onLeave={() => void handleLeave()}
+          onOpenSkillGuide={() => setGuideOpen(true)}
+        />
       );
     } else {
       content = (
@@ -206,7 +225,15 @@ export default function App() {
       );
     }
   } else if (room) {
-    content = <WaitingRoom room={room} connected={connected} onError={showError} onLeave={() => void handleLeave()} />;
+    content = (
+      <WaitingRoom
+        room={room}
+        connected={connected}
+        onError={showError}
+        onLeave={() => void handleLeave()}
+        onOpenSkillGuide={() => setGuideOpen(true)}
+      />
+    );
   } else {
     content = (
       <Lobby
@@ -217,6 +244,7 @@ export default function App() {
         onError={showError}
         onOpenHistory={() => setModal('history')}
         onOpenLogs={() => setModal('logs')}
+        onOpenSkillGuide={() => setGuideOpen(true)}
         onLogout={() => void handleLogout()}
       />
     );
@@ -225,6 +253,7 @@ export default function App() {
   return (
     <>
       {content}
+      {guideOpen && <SkillGuide onClose={() => setGuideOpen(false)} />}
       {modal === 'history' && (
         <HistoryModal token={auth.token} user={auth.user} onClose={() => setModal(null)} onError={showError} />
       )}

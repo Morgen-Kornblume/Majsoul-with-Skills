@@ -8,9 +8,10 @@ interface WaitingRoomProps {
   connected: boolean;
   onError: (message: string) => void;
   onLeave: () => void;
+  onOpenSkillGuide: () => void;
 }
 
-export default function WaitingRoom({ room, connected, onError, onLeave }: WaitingRoomProps) {
+export default function WaitingRoom({ room, connected, onError, onLeave, onOpenSkillGuide }: WaitingRoomProps) {
   const [busy, setBusy] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
   const [editingPw, setEditingPw] = useState(false);
@@ -25,6 +26,7 @@ export default function WaitingRoom({ room, connected, onError, onLeave }: Waiti
   const spectating = room.mySeat < 0;
   const me = spectating ? null : room.players[room.mySeat];
   const isHost = !spectating && Boolean(me?.isHost);
+  const showSkillsAtStart = room.rules.showSkillsAtStart !== false;
 
   const copyCode = async () => {
     try {
@@ -66,6 +68,17 @@ export default function WaitingRoom({ room, connected, onError, onLeave }: Waiti
     const res = await emitAck('room:updateSettings', { roomId: room.id, allowSpectators: !room.allowSpectators });
     setBusy(null);
     if (!res.ok) onError(res.error ?? '修改观战设置失败');
+  };
+
+  const toggleShowSkills = async () => {
+    if (busy) return;
+    setBusy('settings');
+    const res = await emitAck('room:updateSettings', {
+      roomId: room.id,
+      showSkillsAtStart: !showSkillsAtStart,
+    });
+    setBusy(null);
+    if (!res.ok) onError(res.error ?? '修改技能显示设置失败');
   };
 
   const savePassword = async (clear: boolean) => {
@@ -135,6 +148,9 @@ export default function WaitingRoom({ room, connected, onError, onLeave }: Waiti
           </div>
         </div>
         <div className="topbar-right">
+          <button type="button" className="ghost-btn small" onClick={onOpenSkillGuide}>
+            技能说明
+          </button>
           <span className={`conn-pill ${connected ? 'online' : 'offline'}`}>
             <span className="conn-dot" />
             {connected ? '服务器已连接' : '连接已断开，正在重连…'}
@@ -147,7 +163,7 @@ export default function WaitingRoom({ room, connected, onError, onLeave }: Waiti
           <div className="waiting-title">
             <div className="eyebrow">
               <span className="eyebrow-line" />
-              {modeName(room.rules)} · {room.rules.skillMode ? '技能测试模式' : '段位场'}
+              {modeName(room.rules)} · {room.rules.skillMode ? '技能模式' : '段位场'}
             </div>
             <h1>
               等待入座
@@ -165,7 +181,9 @@ export default function WaitingRoom({ room, connected, onError, onLeave }: Waiti
               <span className={room.hasPassword ? 'has-lock' : ''}>{room.hasPassword ? '已设置密码' : '无密码'}</span>
               <span>{room.allowSpectators ? `允许观战${room.spectatorCount > 0 ? ` · ${room.spectatorCount} 人` : ''}` : '禁止观战'}</span>
               <span>{room.thinkBaseSeconds}s+{room.thinkExtraSeconds}s</span>
-              {room.rules.skillMode && <span>技能 · 开局随机不重复</span>}
+              {room.rules.skillMode && (
+                <span>技能 · 随机不重复 · {showSkillsAtStart ? '开局显示' : '发动后显示'}</span>
+              )}
             </div>
           </div>
         </section>
@@ -264,6 +282,29 @@ export default function WaitingRoom({ room, connected, onError, onLeave }: Waiti
                     </button>
                   )}
                 </div>
+                {room.rules.skillMode && (
+                  <div className="setting-item">
+                    <div className="setting-copy">
+                      <span>技能显示</span>
+                      <b>{showSkillsAtStart ? '开局显示全部技能' : '开局隐藏 · 发动后显示'}</b>
+                      <small>
+                        {showSkillsAtStart
+                          ? '开局即可在每名玩家旁看到本局随机抽取的技能。'
+                          : '开局不显示技能；任意玩家发动技能时，牌桌中央播放技能名动画并在该玩家旁显示。'}
+                      </small>
+                    </div>
+                    {isHost && (
+                      <button
+                        type="button"
+                        className={`setting-toggle ${showSkillsAtStart ? 'on' : ''}`}
+                        onClick={() => void toggleShowSkills()}
+                        disabled={busy !== null}
+                      >
+                        {showSkillsAtStart ? '设为开局隐藏' : '设为开局显示'}
+                      </button>
+                    )}
+                  </div>
+                )}
                 <div className="setting-item">
                   <div className="setting-copy">
                     <span>房间密码</span>

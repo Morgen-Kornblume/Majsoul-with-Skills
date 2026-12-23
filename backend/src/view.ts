@@ -1,4 +1,14 @@
-import type { CallOption, GameRules, MeldType, RoundPhase, SkillId, SkillPromptView, Tile, WinCandidate } from './types';
+import type {
+  CallOption,
+  GameRules,
+  MeldType,
+  RoundPhase,
+  SkillActivationView,
+  SkillId,
+  SkillPromptView,
+  Tile,
+  WinCandidate,
+} from './types';
 import {
   MahjongGame,
   type AvailableActions,
@@ -48,6 +58,7 @@ export interface ClientPlayerView {
   waits: number[] | null;
   tenpai: boolean | null;
   skill: SkillId | null;
+  skillRevealed: boolean;
   chainKind?: number | null;
   lockedKinds?: number[] | null;
 }
@@ -114,6 +125,7 @@ export interface GameStateView {
   myWaits: number[];
   prompt: SkillPromptView | null;
   promptSeat: number | null;
+  skillActivation: SkillActivationView | null;
 }
 
 export interface ViewOptions {
@@ -272,8 +284,9 @@ export function serializeGame(game: MahjongGame, mySeat: number, opts: ViewOptio
         kita: [...p.kita],
         waits,
         tenpai,
-        skill: p.skill,
-        chainKind: p.skillState.chainKind ?? null,
+        skill: game.players[p.seat].skillRevealed ? p.skill : null,
+        skillRevealed: game.players[p.seat].skillRevealed,
+        chainKind: game.players[p.seat].skillRevealed ? p.skillState.chainKind ?? null : null,
         lockedKinds:
           !spectator && p.seat === viewSeat && p.skillState.lockedCounts
             ? Object.keys(p.skillState.lockedCounts)
@@ -327,6 +340,7 @@ export function serializeGame(game: MahjongGame, mySeat: number, opts: ViewOptio
     myWaits: actions.waits,
     prompt: promptView,
     promptSeat,
+    skillActivation: r?.skillActivation ? { ...r.skillActivation } : null,
   };
 }
 
@@ -357,6 +371,7 @@ export interface ReplaySnapshotPlayer {
   waits: number[];
   tenpai: boolean;
   skill?: SkillId | null;
+  skillRevealed?: boolean;
   chainKind?: number | null;
   copySelection?: Tile[];
   lockedKinds?: number[];
@@ -433,6 +448,7 @@ export function serializeReplaySnapshot(game: MahjongGame): ReplaySnapshot {
       waits: rev ? [...rev.waits] : [],
       tenpai: rev ? rev.tenpai : false,
       skill: p.skill,
+      skillRevealed: game.players[p.seat].skillRevealed,
       chainKind: p.skillState.chainKind ?? null,
       copySelection: p.skillState.copySelection ? [...p.skillState.copySelection] : undefined,
       lockedKinds: p.skillState.lockedCounts

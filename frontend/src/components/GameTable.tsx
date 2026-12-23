@@ -9,6 +9,7 @@ import type {
   RoundView,
   RoomView,
   ScoreResult,
+  SkillActivationView,
   WinCandidate,
 } from '../types';
 import { SKILL_NAMES } from '../types';
@@ -23,6 +24,7 @@ interface GameTableProps {
   connected: boolean;
   onError: (message: string) => void;
   onLeave: () => void;
+  onOpenSkillGuide: () => void;
 }
 
 type TablePos = 'bottom' | 'right' | 'top' | 'left';
@@ -102,12 +104,12 @@ function PlayerTag({
           {player.riichi && <span className="mini-tag riichi">{riichiLabel}</span>}
           {player.ippatsu && <span className="mini-tag ippatsu">一发</span>}
           {isFuriten(player) && <span className="mini-tag furiten">振听</span>}
-          {player.skill && (
+          {player.skill && player.skillRevealed !== false && (
             <span className={`mini-tag skill-tag ${player.skill === 'peek' || player.skill === 'throne' ? 'gold' : ''}`}>
               {SKILL_NAMES[player.skill] ?? player.skill}
             </span>
           )}
-          {player.skill === 'chain' && player.chainKind != null && (
+          {player.skill === 'chain' && player.skillRevealed !== false && player.chainKind != null && (
             <span className="mini-tag chain-tag">铁索 {kindLabel(player.chainKind)}</span>
           )}
           {!player.connected && !player.isBot && <span className="mini-tag offline">离线</span>}
@@ -292,7 +294,7 @@ function CircleIcon({ name }: { name: 'log' | 'leave' | 'close' }) {
   );
 }
 
-export default function GameTable({ game, room, connected, onError, onLeave }: GameTableProps) {
+export default function GameTable({ game, room, connected, onError, onLeave, onOpenSkillGuide }: GameTableProps) {
   const r = game.round;
   const mySeat = game.mySeat;
   const n = game.rules.playerCount;
@@ -312,6 +314,8 @@ export default function GameTable({ game, room, connected, onError, onLeave }: G
     candidates: WinCandidate[];
     selected: number;
   } | null>(null);
+  const [skillAnim, setSkillAnim] = useState<SkillActivationView | null>(null);
+  const lastSkillAnimKeyRef = useRef('');
   const [showLogs, setShowLogs] = useState(false);
   const autoSentRef = useRef('');
   const clockSkewRef = useRef(0);
@@ -343,6 +347,19 @@ export default function GameTable({ game, room, connected, onError, onLeave }: G
   useEffect(() => {
     setPromptPicked([]);
   }, [game.prompt?.id]);
+
+  useEffect(() => {
+    const act = game.skillActivation;
+    if (!act) return;
+    const key = `${act.id}-${act.at}`;
+    if (lastSkillAnimKeyRef.current === key) return;
+    lastSkillAnimKeyRef.current = key;
+    if (Date.now() - act.at > 6000) return;
+    setSkillAnim(act);
+    const duration = Math.max(400, act.durationMs || 1600);
+    const timer = window.setTimeout(() => setSkillAnim(null), duration);
+    return () => window.clearTimeout(timer);
+  }, [game.skillActivation?.id, game.skillActivation?.at]);
 
   const sendAction = useCallback(
     async (action: GameAction) => {
@@ -548,6 +565,15 @@ export default function GameTable({ game, room, connected, onError, onLeave }: G
 
   return (
     <div className={`game-shell ${spectating ? 'spectating' : ''}`}>
+      {skillAnim && (
+        <div className="skill-anim-layer" key={`${skillAnim.id}-${skillAnim.at}`} aria-live="polite">
+          <div className="skill-anim-burst" aria-hidden="true" />
+          <div className="skill-anim-kicker">
+            {r.players[skillAnim.seat]?.name ?? '玩家'} · 发动技能
+          </div>
+          <div className="skill-anim-name">{SKILL_NAMES[skillAnim.skill] ?? skillAnim.name}</div>
+        </div>
+      )}
       <header className="game-hud">
         <div className="hud-left">
           <div className="hud-brand">
@@ -576,9 +602,18 @@ export default function GameTable({ game, room, connected, onError, onLeave }: G
               <i style={{ width: `${Math.round(think.ratio * 100)}%` }} />
             </span>
           )}
+          {!think && skillAnim && tc?.enabled && (
+            <span className="think-chip paused" title="技能动画播放期间暂停思考计时，不会消耗基础或额外思考时间">
+              <span className="think-chip-label">思考</span>
+              <b>暂停</b>
+            </span>
+          )}
         </div>
         <div className="hud-right">
           {!connected && <span className="conn-pill offline small"><span className="conn-dot" />重连中…</span>}
+          <button type="button" className="hud-btn" onClick={onOpenSkillGuide}>
+            技能
+          </button>
           <button type="button" className={`hud-btn ${showLogs ? 'active' : ''}`} onClick={() => setShowLogs((v) => !v)}>
             <CircleIcon name="log" />
             牌谱

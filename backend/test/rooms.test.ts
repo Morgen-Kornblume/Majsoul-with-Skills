@@ -2,7 +2,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { io as clientIo, type Socket as ClientSocket } from 'socket.io-client';
 import { buildServer, type BuiltServer } from '../src/server';
 import type { Database } from '../src/db';
-import type { GamePush, LobbyRoomSummary, RoomView } from '../src/rooms';
+import { DEFAULT_CONFIG, type GamePush, type LobbyRoomSummary, type RoomView } from '../src/rooms';
 import type { FinalResultView } from '../src/game';
 import { createTestDatabase, dropTestDatabase } from './testDb';
 
@@ -159,6 +159,10 @@ function autoplayHandler(socket: ClientSocket, onFinal: (final: FinalResultView,
 }
 
 describe('socket rooms (authenticated)', () => {
+  it('defaults the between-round auto-advance delay to 15 seconds', () => {
+    expect(DEFAULT_CONFIG.resultDelayMs).toBe(15000);
+  });
+
   it('creates a room, accepts joins and bots, starts a game, and hides opponents hands', async () => {
     const host = await registerUser('host', '房主');
     const playerB = await registerUser('player', '玩家B');

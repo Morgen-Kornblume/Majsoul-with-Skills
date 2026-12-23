@@ -3,6 +3,7 @@ import { MahjongGame, type GameAction, type PendingPrompt } from '../src/game';
 import { chooseBotAction } from '../src/bot';
 import { scoreHand, scoreHandCandidates, type ScoreContext } from '../src/scoring';
 import { getWildcardWaits } from '../src/wildcards';
+import { serializeGame } from '../src/view';
 import type { GameRules, SkillId, Tile } from '../src/types';
 import { kindOf, mulberry32, sortTiles } from '../src/tiles';
 
@@ -172,6 +173,27 @@ describe('skill mode: assignment, wildcards, watch, chain, copy', () => {
     expect(skills.every(Boolean)).toBe(true);
     expect(new Set(skills).size).toBe(4);
     autoPrompts(g);
+  });
+
+  it('hidden-start skill mode hides skills until activation and emits a skill animation event', () => {
+    const g = makeGame({ ...R4, showSkillsAtStart: false }, ['copy', null, null, null], 77);
+    expect(g.players[0].skillRevealed).toBe(false);
+    const before = serializeGame(g, 0);
+    expect(before.round!.players[0].skill).toBeNull();
+    expect(before.round!.players[0].skillRevealed).toBe(false);
+    expect(before.skillActivation).toBeNull();
+
+    const prompt = promptOf(g);
+    const chosen = (prompt.tiles ?? []).slice(0, prompt.selectCount ?? 1).map((c) => c.tile);
+    expect(answerTiles(g, chosen).ok).toBe(true);
+    expect(g.players[0].skillRevealed).toBe(true);
+    expect(g.round!.skillActivation).toMatchObject({ seat: 0, skill: 'copy', name: '多多益善' });
+    expect(g.round!.skillActivation!.durationMs).toBeGreaterThan(0);
+
+    const after = serializeGame(g, 0);
+    expect(after.round!.players[0].skill).toBe('copy');
+    expect(after.round!.players[0].skillRevealed).toBe(true);
+    expect(after.skillActivation).toMatchObject({ seat: 0, skill: 'copy', name: '多多益善' });
   });
 
   it('AI prompt policy: activates optional skills whenever possible and picks valid selections', () => {

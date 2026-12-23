@@ -12,6 +12,7 @@ interface LobbyProps {
   onError: (message: string) => void;
   onOpenHistory: () => void;
   onOpenLogs: () => void;
+  onOpenSkillGuide: () => void;
   onLogout: () => void;
 }
 
@@ -22,12 +23,13 @@ interface PendingPassword {
   roomId: string;
 }
 
-export default function Lobby({ user, stats, rooms, connected, onError, onOpenHistory, onOpenLogs, onLogout }: LobbyProps) {
+export default function Lobby({ user, stats, rooms, connected, onError, onOpenHistory, onOpenLogs, onOpenSkillGuide, onLogout }: LobbyProps) {
   const [playerCount, setPlayerCount] = useState<PlayerCount>(4);
   const [length, setLength] = useState<MatchLength>('east');
   const [password, setPassword] = useState('');
   const [allowSpectators, setAllowSpectators] = useState(true);
   const [skillMode, setSkillMode] = useState(false);
+  const [showSkillsAtStart, setShowSkillsAtStart] = useState(true);
   const [thinkBase, setThinkBase] = useState('10');
   const [thinkExtra, setThinkExtra] = useState('30');
   const [joinCode, setJoinCode] = useState('');
@@ -71,6 +73,7 @@ export default function Lobby({ user, stats, rooms, connected, onError, onOpenHi
       password: password || undefined,
       allowSpectators,
       skillMode,
+      showSkillsAtStart: skillMode ? showSkillsAtStart : undefined,
       thinkBaseSeconds: baseNum,
       thinkExtraSeconds: extraNum,
     });
@@ -213,6 +216,9 @@ export default function Lobby({ user, stats, rooms, connected, onError, onOpenHi
           </button>
           <button type="button" className="ghost-btn small" onClick={onOpenLogs}>
             {user.role === 'admin' ? '行为日志 · 全部' : '行为日志'}
+          </button>
+          <button type="button" className="ghost-btn small" onClick={onOpenSkillGuide}>
+            技能说明
           </button>
           <button type="button" className="ghost-btn small" onClick={() => setRulesOpen(true)}>
             规则说明
@@ -364,8 +370,21 @@ export default function Lobby({ user, stats, rooms, connected, onError, onOpenHi
                 />
                 <span className="check-box" aria-hidden="true" />
                 <span>
-                  <strong>技能测试模式</strong>
+                  <strong>技能模式</strong>
                   <small>开局时每名玩家随机抽取 1 个技能，不同玩家不会重复；电脑会优先发动技能</small>
+                </span>
+              </label>
+              <label className="check-row" style={{ opacity: skillMode ? 1 : 0.5 }}>
+                <input
+                  type="checkbox"
+                  checked={showSkillsAtStart}
+                  onChange={(e) => setShowSkillsAtStart(e.target.checked)}
+                  disabled={busy !== null || !skillMode}
+                />
+                <span className="check-box" aria-hidden="true" />
+                <span>
+                  <strong>开局显示技能</strong>
+                  <small>关闭后开局不显示技能，发动技能时在牌桌中央播放技能名动画并在对应玩家旁显示</small>
                 </span>
               </label>
             </div>
@@ -417,7 +436,7 @@ export default function Lobby({ user, stats, rooms, connected, onError, onOpenHi
               <div className="rule-box-head">
                 <span>{modeName({ playerCount, length })}</span>
                 <span className="rule-tag">
-                  {skillMode ? '技能模式 · 随机不重复' : isSanma ? '自摸损 · 拔北' : '赤五 × 3'}
+                  {skillMode ? `技能模式 · 随机不重复${showSkillsAtStart ? '' : ' · 隐藏开局'}` : isSanma ? '自摸损 · 拔北' : '赤五 × 3'}
                 </span>
               </div>
               <div className="rule-grid">
