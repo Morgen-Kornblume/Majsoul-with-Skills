@@ -1,0 +1,17 @@
+{
+  "name": "majsoul-with-skills",
+  "version": "0.1.0",
+  "private": true,
+  "description": "雀魂段位场规则复刻 · 四人/三人立直麻将纯网页游戏（Docker 一键部署）",
+  "scripts": {
+    "dev:backend": "npm --prefix backend run dev",
+    "dev:frontend": "npm --prefix frontend run dev",
+    "build": "npm --prefix backend run build && npm --prefix frontend run build",
+    "test": "npm --prefix backend test",
+    "typecheck": "npm --prefix backend run typecheck && npm --prefix frontend run typecheck",
+    "docker:up": "docker compose up -d --build",
+    "docker:down": "docker compose down",
+    "docker:ps": "docker compose ps",
+    "docker:logs": "docker compose logs -f"
+  }
+}

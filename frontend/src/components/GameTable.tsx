@@ -1,0 +1,664 @@
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import type { CSSProperties, RefObject } from 'react';
+import type {
+  CallOption,
+  ClientMeldView,
+  ClientPlayerView,
+  GameAction,
+  GamePush,
+  RoundView,
+  RoomView,
+  ScoreResult,
+} from '../types';
+import { emitAck } from '../socket';
+import { formatPoints, kindLabel, kindLabels, kindOf, modeName, windName } from '../lib/tiles';
+import Tile from './Tile';
+import ResultModal from './ResultModal';
+
+interface GameTableProps {
+  game: GamePush;
+  room: RoomView;
+  connected: boolean;
+  onError: (message: string) => void;
+  onLeave: () => void;
+}
+
+type TablePos = 'bottom' | 'right' | 'top' | 'left';
+
+function positionOf(seat: number, mySeat: number, playerCount: number): TablePos {
+  const rel = (seat - mySeat + playerCount) % playerCount;
+  if (rel === 0) return 'bottom';
+  if (playerCount === 4) {
+    if (rel === 1) return 'right';
+    if (rel === 2) return 'top';
+    return 'left';
+  }
+  return rel === 1 ? 'right' : 'left';
+}
+
+function useStageScale(ref: RefObject<HTMLDivElement | null>): number {
+  const [scale, setScale] = useState(1);
+  useLayoutEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    const update = () => {
+      const w = el.clientWidth;
+      const h = el.clientHeight;
+      if (w > 0 && h > 0) setScale(Math.min(w / 1280, h / 800));
+    };
+    update();
+    const ro = new ResizeObserver(update);
+    ro.observe(el);
+    window.addEventListener('resize', update);
+    return () => {
+      ro.disconnect();
+      window.removeEventListener('resize', update);
+    };
+  }, [ref]);
+  return scale;
+}
+
+function scoreShort(score: ScoreResult): string {
+  if (score.yakuman.length > 0) return score.limitLabel || '役满';
+  const base = `${score.han}番${score.fu}符`;
+  return score.limitLabel ? `${score.limitLabel} · ${base}` : base;
+}
+
+function isFuriten(p: ClientPlayerView): boolean {
+  return p.tempFuriten || p.riichiFuriten;
+}
+
+function PlayerTag({ player, game, variant, active }: { player: ClientPlayerView; game: GamePush; variant: 'me' | 'compact'; active: boolean }) {
+  const riichiLabel = player.doubleRiichi ? '两立直' : '立直';
+  const waits = player.seat === game.mySeat ? (game.myWaits.length > 0 ? game.myWaits : player.waits ?? []) : [];
+  const showWaits = waits.length > 0 && !game.finalResult;
+  return (
+    <div className={`player-tag ${variant === 'me' ? 'me' : 'compact'} wind-${player.wind} ${active ? 'active' : ''} ${player.connected ? '' : 'offline'}`}>
+      <span className={`wind-badge wind-${player.wind} ${player.dealer ? 'dealer' : ''}`}>
+        {windName(player.wind)}
+        {player.dealer && <i>亲</i>}
+      </span>
+      <div className="tag-main">
+        <div className="tag-name-line">
+          <span className="tag-name" title={player.name}>{player.name}</span>
+          {variant === 'me' && <span className="badge teal">你</span>}
+          {player.riichi && <span className="mini-tag riichi">{riichiLabel}</span>}
+          {player.ippatsu && <span className="mini-tag ippatsu">一发</span>}
+          {isFuriten(player) && <span className="mini-tag furiten">振听</span>}
+          {!player.connected && !player.isBot && <span className="mini-tag offline">离线</span>}
+        </div>
+        <div className="tag-points">
+          {formatPoints(player.points)}
+          <small>点</small>
+        </div>
+        {variant === 'me' && showWaits && (
+          <div className="tag-waits">
+            听牌 <b>{kindLabels(waits)}</b>
+            {isFuriten(player) && <span>（振听中）</span>}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function River({ player, pos }: { player: ClientPlayerView; pos: TablePos }) {
+  return (
+    <div className={`river river-${pos}`} aria-label={`${player.name} 的牌河`}>
+      {player.discards.map((d, i) => (
+        <div
+          key={`${d.tile}-${i}`}
+          className={`river-cell ${d.riichi ? 'riichi-decl' : ''} ${d.called ? 'called' : ''}`}
+          title={`${d.tile}${d.riichi ? ' · 立直宣言牌' : ''}${d.called ? ' · 已被鸣牌' : ''}`}
+        >
+          <Tile tile={d.tile} size="sm" rotated={d.riichi} dimmed={d.called} className={d.riichi ? 'riichi-tile' : ''} />
+          {d.called && <span className="called-mark">鸣</span>}
+        </div>
+      ))}
+    </div>
+  );
+}
+
+function MeldView({ meld }: { meld: ClientMeldView }) {
+  const label = meld.type === 'ankan' ? '暗杠' : meld.type === 'kakan' ? '加杠' : meld.type === 'minkan' ? '明杠' : meld.type === 'pon' ? '碰' : '吃';
+  return (
+    <div className={`melds-group meld-${meld.type}`} title={`${label} ${meld.tiles.join(' ')}`}>
+      {meld.tiles.map((t, i) => {
+        const innerAnkan = meld.type === 'ankan' && (i === 1 || i === 2);
+        const called = meld.type !== 'ankan' && t === meld.calledTile;
+        return <Tile key={`${t}-${i}`} tile={t} size="sm" faceDown={innerAnkan} className={called ? 'called' : ''} />;
+      })}
+      <span className="meld-tag">{label}</span>
+    </div>
+  );
+}
+
+function MeldsZone({ player, pos }: { player: ClientPlayerView; pos: TablePos }) {
+  const hasAny = player.melds.length > 0 || player.kita.length > 0;
+  return (
+    <div className={`melds-zone zone-${pos} ${hasAny ? '' : 'empty'}`}>
+      {player.kita.length > 0 && (
+        <div className="melds-group meld-kita" title={`拔北 ${player.kita.length} 枚`}>
+          {player.kita.map((_, i) => (
+            <Tile key={i} tile="N" size="sm" />
+          ))}
+          <span className="meld-tag">拔北 ×{player.kita.length}</span>
+        </div>
+      )}
+      {player.melds.map((m, i) => (
+        <MeldView key={`${m.type}-${i}`} meld={m} />
+      ))}
+    </div>
+  );
+}
+
+function OpponentHand({ player, pos }: { player: ClientPlayerView; pos: TablePos }) {
+  const count = Math.max(0, player.concealedCount);
+  return (
+    <div className={`hand-backs hand-backs-${pos}`} aria-label={`${player.name} 的手牌（${count} 张）`}>
+      {Array.from({ length: count }).map((_, i) => (
+        <Tile key={i} tile="E" size="sm" faceDown />
+      ))}
+    </div>
+  );
+}
+
+function CenterConsole({ game, r }: { game: GamePush; r: RoundView }) {
+  const active = r.players[r.turn];
+  const statusLabel = r.context === 'ended' ? '本局结束' : r.pending ? '等待回应' : r.turn === game.mySeat ? '你的回合' : `${active?.name ?? ''} 回合`;
+  const fullWall = game.rules.playerCount === 4 ? 69 : 50;
+  const wallSegments = 18;
+  const onSegments = Math.max(0, Math.min(wallSegments, Math.ceil((r.remainingLive / fullWall) * wallSegments)));
+  const posMap = new Map<TablePos, ClientPlayerView>();
+  for (const p of r.players) posMap.set(positionOf(p.seat, game.mySeat, game.rules.playerCount), p);
+
+  return (
+    <div className={`center-console ${r.pending ? 'is-waiting' : ''} ${r.turn === game.mySeat && r.context === 'discard' ? 'my-turn' : ''}`}>
+      <div className="console-compass" aria-hidden="true">
+        {(['top', 'right', 'bottom', 'left'] as TablePos[]).map((pos) => {
+          const p = posMap.get(pos);
+          return (
+            <span key={pos} className={`compass-mark compass-${pos} ${p && r.turn === p.seat && r.context !== 'ended' ? 'active' : ''} ${p ? '' : 'ghost'}`}>
+              {p ? windName(p.wind) : '·'}
+            </span>
+          );
+        })}
+      </div>
+
+      <div className="console-top">
+        <div className="console-round">{r.roundLabel}</div>
+        <div className="console-honba">{r.honba} 本场</div>
+      </div>
+
+      <div className="console-mid">
+        <div className="wall-box">
+          <small>牌山</small>
+          <div className="wall-count">
+            <strong>{r.remainingLive}</strong>
+            <span>枚</span>
+          </div>
+          <div className="wall-bar" aria-hidden="true">
+            {Array.from({ length: wallSegments }).map((_, i) => (
+              <i key={i} className={i < onSegments ? 'on' : ''} />
+            ))}
+          </div>
+        </div>
+
+        <div className="console-emblem">
+          <div className={`turn-orb ${r.pending ? 'calls' : ''} ${r.turn === game.mySeat && !r.pending ? 'mine' : ''}`}>
+            <span>{r.context === 'ended' ? '终' : r.pending ? '判' : active ? windName(active.wind) : '巡'}</span>
+          </div>
+          <small className="turn-label">{statusLabel}</small>
+        </div>
+
+        <div className="stick-box">
+          <small>立直棒</small>
+          <div className="wall-count">
+            <strong>{r.riichiSticks}</strong>
+            <span>根</span>
+          </div>
+          <div className="stick-icons" aria-hidden="true">
+            {Array.from({ length: Math.min(r.riichiSticks, 4) }).map((_, i) => (
+              <i key={i} />
+            ))}
+          </div>
+        </div>
+      </div>
+
+      <div className="console-dora">
+        <div className="dora-label">
+          <span>宝牌指示牌</span>
+          <small>{r.kanCount > 0 ? `杠 ${r.kanCount}` : '赤宝牌'}</small>
+        </div>
+        <div className="dora-tiles">
+          {[0, 1, 2, 3, 4].map((i) => {
+            const ind = r.doraIndicators[i];
+            return ind ? (
+              <Tile key={i} tile={ind} size="xs" className="dora-ind" title={`宝牌指示牌：${ind}`} />
+            ) : (
+              <Tile key={i} tile="E" size="xs" faceDown className="dora-slot" />
+            );
+          })}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function CircleIcon({ name }: { name: 'log' | 'leave' | 'close' }) {
+  if (name === 'close') return <span aria-hidden="true">×</span>;
+  if (name === 'leave') {
+    return (
+      <svg viewBox="0 0 20 20" width="15" height="15" aria-hidden="true">
+        <path d="M8 3H4.5A1.5 1.5 0 0 0 3 4.5v11A1.5 1.5 0 0 0 4.5 17H8M12.5 6.5 16 10l-3.5 3.5M16 10H7.5" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" />
+      </svg>
+    );
+  }
+  return (
+    <svg viewBox="0 0 20 20" width="15" height="15" aria-hidden="true">
+      <path d="M4 5.5h12M4 10h12M4 14.5h8" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" />
+    </svg>
+  );
+}
+
+export default function GameTable({ game, room, connected, onError, onLeave }: GameTableProps) {
+  const r = game.round;
+  const mySeat = game.mySeat;
+  const n = game.rules.playerCount;
+  const me = r?.players[mySeat];
+
+  const viewportRef = useRef<HTMLDivElement>(null);
+  const scale = useStageScale(viewportRef);
+  const busyRef = useRef(false);
+  const [busy, setBusy] = useState(false);
+  const [riichiMode, setRiichiMode] = useState(false);
+  const [showLogs, setShowLogs] = useState(false);
+  const autoSentRef = useRef('');
+
+  useEffect(() => {
+    setRiichiMode(false);
+  }, [game.version]);
+
+  useEffect(() => {
+    if (game.stage !== 'discard' && riichiMode) setRiichiMode(false);
+  }, [game.stage, riichiMode]);
+
+  const sendAction = useCallback(
+    async (action: GameAction) => {
+      if (busyRef.current) return;
+      busyRef.current = true;
+      setBusy(true);
+      const res = await emitAck('game:action', { action });
+      busyRef.current = false;
+      setBusy(false);
+      if (!res.ok) onError(res.error ?? '操作失败');
+    },
+    [onError],
+  );
+
+  const handleLeave = () => {
+    if (busyRef.current) return;
+    onLeave();
+  };
+
+  const autoKey = r && game.stage === 'discard' && r.turn === mySeat ? `${game.version}:${r.turn}` : '';
+
+  useEffect(() => {
+    if (!autoKey || !r || game.stage !== 'discard') return;
+    const a = game.actions;
+    if (!a.riichiOnlyDrawn || !a.canDiscard || a.canTsumo) return;
+    if (a.ankanKinds.length > 0 || a.kakanKinds.length > 0 || a.canKita) return;
+    const drawn = r.players[mySeat]?.drawnTile;
+    if (!drawn) return;
+    if (autoSentRef.current === autoKey) return;
+    const timer = window.setTimeout(() => {
+      autoSentRef.current = autoKey;
+      void sendAction({ type: 'discard', tile: drawn });
+    }, 520);
+    return () => window.clearTimeout(timer);
+  }, [autoKey, game.actions, game.stage, mySeat, r, sendAction]);
+
+  if (!r || !me) {
+    return (
+      <div className="game-shell">
+        <div className="game-loading">
+          <div className="spinner" />
+          <p>正在载入牌桌…</p>
+        </div>
+      </div>
+    );
+  }
+
+  const actions = game.actions;
+  const isMyTurn = game.stage === 'discard' && r.turn === mySeat;
+  const canAct = isMyTurn && actions.canDiscard;
+  const inCalls = game.stage === 'calls';
+  const pending = r.pending;
+  const pendingFromMe = pending?.from === mySeat;
+  const showCallButtons = inCalls && actions.calls.length > 0 && !actions.waiting;
+  const activeSeat = pending ? pending.from : r.context !== 'ended' ? r.turn : -1;
+
+  let hudStatus = '';
+  if (game.stage === 'matchEnded') hudStatus = '对局结束';
+  else if (game.stage === 'roundEnded') hudStatus = '本局结束';
+  else if (inCalls) hudStatus = pendingFromMe ? '等待其他玩家回应…' : '鸣牌 / 荣和判定中…';
+  else hudStatus = r.turn === mySeat ? '你的回合' : `轮到 ${r.players[r.turn]?.name ?? ''}`;
+
+  const clickTile = (tile: string, isDrawn: boolean) => {
+    if (!canAct || busy) return;
+    if (actions.riichiOnlyDrawn && !isDrawn) {
+      onError('立直后只能摸切');
+      return;
+    }
+    if (riichiMode) {
+      if (!actions.riichiDiscardKinds.includes(kindOf(tile))) {
+        onError('打出这张牌后未听牌，不能立直');
+        return;
+      }
+      setRiichiMode(false);
+      void sendAction({ type: 'discard', tile, riichi: true });
+      return;
+    }
+    void sendAction({ type: 'discard', tile });
+  };
+
+  const renderCallButton = (opt: CallOption, index: number) => {
+    const labelByType: Record<CallOption['type'], string> = {
+      ron: '荣和',
+      pon: '碰',
+      kan: '杠',
+      chi: '吃',
+    };
+    const sub =
+      opt.type === 'ron' && opt.preview
+        ? `${scoreShort(opt.preview)} · ${opt.preview.pointsLabel}`
+        : opt.type === 'chi' && opt.chiTiles
+          ? opt.chiTiles.map((t) => t.replace(/^0/, '赤')).join(' ')
+          : kindLabel(kindOf(opt.tile));
+    const cls =
+      opt.type === 'ron' ? 'call-ron' : opt.type === 'chi' ? 'call-chi' : opt.type === 'pon' ? 'call-pon' : 'call-kan';
+    return (
+      <button
+        key={`${opt.id}-${index}`}
+        type="button"
+        className={`action-btn ${cls}`}
+        disabled={busy}
+        onClick={() => void sendAction({ type: 'call', optionId: opt.id })}
+      >
+        <span>{labelByType[opt.type]}</span>
+        <small>{sub}</small>
+      </button>
+    );
+  };
+
+  return (
+    <div className="game-shell">
+      <header className="game-hud">
+        <div className="hud-left">
+          <div className="hud-brand">
+            <span className="brand-mark small">雀</span>
+            <span className="hud-title">雀魂演武场</span>
+          </div>
+          <span className="hud-chip">房间 {room.id}</span>
+          <span className="hud-chip accent">{modeName(game.rules)}</span>
+          <span className="hud-chip">{r.roundLabel} · {r.honba}本场</span>
+        </div>
+        <div className="hud-center">
+          <span className={`hud-status-dot ${isMyTurn ? 'mine' : ''} ${inCalls ? 'calls' : ''}`} />
+          <span className="hud-status-text">{hudStatus}</span>
+        </div>
+        <div className="hud-right">
+          {!connected && <span className="conn-pill offline small"><span className="conn-dot" />重连中…</span>}
+          <button type="button" className={`hud-btn ${showLogs ? 'active' : ''}`} onClick={() => setShowLogs((v) => !v)}>
+            <CircleIcon name="log" />
+            牌谱
+          </button>
+          <button type="button" className="hud-btn danger" onClick={handleLeave}>
+            <CircleIcon name="leave" />
+            退出
+          </button>
+        </div>
+      </header>
+
+      <div className="table-viewport" ref={viewportRef}>
+        <div
+          className={`table-stage ${n === 3 ? 'is-sanma' : 'is-yonma'}`}
+          style={{ transform: `translate(-50%, -50%) scale(${scale})` } as CSSProperties}
+        >
+          <div className="table-felt">
+            <div className="felt-pattern" aria-hidden="true" />
+            <div className="table-rim-glow" aria-hidden="true" />
+          </div>
+
+          <CenterConsole game={game} r={r} />
+
+          {r.players.map((p) => {
+            const pos = positionOf(p.seat, mySeat, n);
+            if (pos === 'bottom') return null;
+            return (
+              <div key={`layer-${p.seat}`} className={`opp-layer opp-${pos}`}>
+                <OpponentHand player={p} pos={pos} />
+                <PlayerTag player={p} game={game} variant="compact" active={r.context !== 'ended' && activeSeat === p.seat} />
+                <MeldsZone player={p} pos={pos} />
+                <River player={p} pos={pos} />
+              </div>
+            );
+          })}
+
+          {me && positionOf(mySeat, mySeat, n) === 'bottom' && (
+            <>
+              <div className="bottom-tag">
+                <PlayerTag player={me} game={game} variant="me" active={r.context !== 'ended' && activeSeat === mySeat} />
+              </div>
+              <MeldsZone player={me} pos="bottom" />
+              <River player={me} pos="bottom" />
+            </>
+          )}
+
+          <div className={`hand-bottom ${canAct ? 'can-act' : ''} ${riichiMode ? 'riichi-selecting' : ''}`}>
+            {(me.hand ?? []).map((t, i) => {
+              const candidate = actions.riichiDiscardKinds.includes(kindOf(t));
+              const lockedByRiichi = actions.riichiOnlyDrawn && canAct;
+              const clickable = canAct && !busy && !lockedByRiichi && (!riichiMode || candidate);
+              return (
+                <Tile
+                  key={`${t}-${i}`}
+                  tile={t}
+                  size="xl"
+                  onClick={clickable ? () => clickTile(t, false) : undefined}
+                  disabled={!clickable}
+                  highlighted={riichiMode && candidate}
+                  dimmed={riichiMode && !candidate}
+                  className={lockedByRiichi ? 'riichi-locked' : ''}
+                />
+              );
+            })}
+            {me.drawnTile &&
+              (() => {
+                const drawnCandidate = actions.riichiDiscardKinds.includes(kindOf(me.drawnTile));
+                const drawnClickable = canAct && !busy && (!riichiMode || drawnCandidate);
+                return (
+                  <div className="drawn-slot">
+                    <Tile
+                      tile={me.drawnTile}
+                      size="xl"
+                      onClick={drawnClickable ? () => clickTile(me.drawnTile!, true) : undefined}
+                      disabled={!drawnClickable}
+                      highlighted={riichiMode ? canAct && drawnCandidate : isMyTurn}
+                      className="drawn-tile"
+                    />
+                  </div>
+                );
+              })()}
+          </div>
+
+          {(game.stage === 'calls' || isMyTurn) && (
+            <div className={`action-bar ${riichiMode ? 'riichi-mode' : ''}`}>
+              {game.stage === 'discard' && isMyTurn && riichiMode && (
+                <>
+                  <div className="riichi-banner">
+                    <span className="riichi-seal">立直</span>
+                    请选择一张高亮的牌打出以宣告立直
+                  </div>
+                  <button type="button" className="action-btn ghost" disabled={busy} onClick={() => setRiichiMode(false)}>
+                    取消立直
+                  </button>
+                </>
+              )}
+              {game.stage === 'discard' && isMyTurn && !riichiMode && (
+                <>
+                  {actions.canTsumo && actions.tsumoPreview && (
+                    <button
+                      type="button"
+                      className="action-btn tsumo"
+                      disabled={busy}
+                      onClick={() => void sendAction({ type: 'tsumo' })}
+                    >
+                      <span>自摸</span>
+                      <small>
+                        {scoreShort(actions.tsumoPreview)} · {actions.tsumoPreview.pointsLabel}
+                      </small>
+                    </button>
+                  )}
+                  {actions.canRiichi && (
+                    <button
+                      type="button"
+                      className="action-btn riichi"
+                      disabled={busy}
+                      onClick={() => setRiichiMode(true)}
+                    >
+                      <span>立直</span>
+                      <small>宣言听牌 · 1000 点</small>
+                    </button>
+                  )}
+                  {actions.ankanKinds.map((k) => (
+                    <button
+                      key={`ankan-${k}`}
+                      type="button"
+                      className="action-btn kan"
+                      disabled={busy}
+                      onClick={() => void sendAction({ type: 'ankan', kind: k })}
+                    >
+                      <span>暗杠</span>
+                      <small>{kindLabel(k)}</small>
+                    </button>
+                  ))}
+                  {actions.kakanKinds.map((k) => (
+                    <button
+                      key={`kakan-${k}`}
+                      type="button"
+                      className="action-btn kan"
+                      disabled={busy}
+                      onClick={() => void sendAction({ type: 'kakan', kind: k })}
+                    >
+                      <span>加杠</span>
+                      <small>{kindLabel(k)}</small>
+                    </button>
+                  ))}
+                  {actions.canKita && (
+                    <button
+                      type="button"
+                      className="action-btn kita"
+                      disabled={busy}
+                      onClick={() => void sendAction({ type: 'kita' })}
+                    >
+                      <span>拔北</span>
+                      <small>+1 番 · 摸岭上牌</small>
+                    </button>
+                  )}
+                  {actions.canKyushu && (
+                    <button
+                      type="button"
+                      className="action-btn ghost warn"
+                      disabled={busy}
+                      onClick={() => void sendAction({ type: 'kyushu' })}
+                      title="宣告九种九牌途中流局（庄家连庄）"
+                    >
+                      <span>九种九牌</span>
+                      <small>途中流局</small>
+                    </button>
+                  )}
+                  {actions.riichiOnlyDrawn &&
+                    !actions.canTsumo &&
+                    actions.ankanKinds.length === 0 &&
+                    actions.kakanKinds.length === 0 &&
+                    !actions.canKita && <div className="auto-hint">立直中 · 自动摸切</div>}
+                </>
+              )}
+              {game.stage === 'calls' &&
+                (showCallButtons ? (
+                  <>
+                    {actions.calls
+                      .slice()
+                      .sort((a, b) => {
+                        const rank = (t: CallOption['type']) => (t === 'ron' ? 0 : t === 'kan' ? 1 : t === 'pon' ? 2 : 3);
+                        return rank(a.type) - rank(b.type);
+                      })
+                      .map(renderCallButton)}
+                    <button
+                      type="button"
+                      className="action-btn ghost"
+                      disabled={busy}
+                      onClick={() => void sendAction({ type: 'pass' })}
+                    >
+                      <span>跳过</span>
+                      <small>Pass</small>
+                    </button>
+                  </>
+                ) : (
+                  <div className={`waiting-prompt ${actions.waiting || pendingFromMe ? '' : 'subtle'}`}>
+                    <span className="pulse-dot" />
+                    {actions.waiting
+                      ? '已选择，等待其他玩家回应…'
+                      : pendingFromMe
+                        ? '已宣告，等待其他玩家回应…'
+                        : `等待 ${pending ? r.players[pending.from]?.name : ''} 的牌 — 鸣牌 / 荣和判定中…`}
+                  </div>
+                ))}
+            </div>
+          )}
+        </div>
+
+        {showLogs && (
+          <aside className="log-drawer">
+            <div className="log-head">
+              <div>
+                <div className="panel-kicker">PLAY LOG</div>
+                <h3>牌谱记录</h3>
+              </div>
+              <button type="button" className="icon-close" onClick={() => setShowLogs(false)} aria-label="关闭牌谱">
+                ×
+              </button>
+            </div>
+            <div className="log-list">
+              {r.logs.length === 0 ? (
+                <p className="log-empty">暂无记录</p>
+              ) : (
+                r.logs
+                  .slice()
+                  .reverse()
+                  .map((text, i) => (
+                    <div key={`${i}-${text}`} className="log-item">
+                      <span className="log-bullet" />
+                      <p>{text}</p>
+                    </div>
+                  ))
+              )}
+            </div>
+          </aside>
+        )}
+      </div>
+
+      {(game.stage === 'roundEnded' || game.stage === 'matchEnded') && (
+        <ResultModal
+          game={game}
+          room={room}
+          busy={busy}
+          onAction={(action) => void sendAction(action)}
+          onLeave={handleLeave}
+          onError={onError}
+        />
+      )}
+    </div>
+  );
+}

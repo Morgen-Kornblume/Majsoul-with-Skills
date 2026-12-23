@@ -1,0 +1,49 @@
+services:
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+      args:
+        NODE_IMAGE: "${NODE_IMAGE:-docker.m.daocloud.io/library/node:24-alpine}"
+    image: majsoul-skills-backend:latest
+    container_name: majsoul-skills-backend
+    ports:
+      - "${BACKEND_PORT:-3001}:3001"
+    environment:
+      NODE_ENV: production
+      PORT: 3001
+      CORS_ORIGIN: "${CORS_ORIGIN:-*}"
+      BOT_DELAY_MS: "${BOT_DELAY_MS:-650}"
+      RESULT_DELAY_MS: "${RESULT_DELAY_MS:-8000}"
+      CALL_TIMEOUT_MS: "${CALL_TIMEOUT_MS:-15000}"
+      TURN_TIMEOUT_MS: "${TURN_TIMEOUT_MS:-30000}"
+      RECONNECT_GRACE_MS: "${RECONNECT_GRACE_MS:-25000}"
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:3001/api/health"]
+      interval: 15s
+      timeout: 3s
+      retries: 5
+      start_period: 5s
+
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+      args:
+        NODE_IMAGE: "${NODE_IMAGE:-docker.m.daocloud.io/library/node:24-alpine}"
+        NGINX_IMAGE: "${NGINX_IMAGE:-docker.m.daocloud.io/library/nginx:1.27-alpine}"
+    image: majsoul-skills-frontend:latest
+    container_name: majsoul-skills-frontend
+    ports:
+      - "${FRONTEND_PORT:-8088}:80"
+    depends_on:
+      backend:
+        condition: service_healthy
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1/"]
+      interval: 15s
+      timeout: 3s
+      retries: 5
+      start_period: 5s

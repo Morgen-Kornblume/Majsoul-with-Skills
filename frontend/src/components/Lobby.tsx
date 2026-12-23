@@ -1,0 +1,404 @@
+import { useState, type CSSProperties, type FormEvent } from 'react';
+import type { LobbyRoomSummary, MatchLength, PlayerCount } from '../types';
+import { emitAck, savePlayerName } from '../socket';
+import { modeName, modeShort } from '../lib/tiles';
+import Tile from './Tile';
+
+interface LobbyProps {
+  name: string;
+  onNameChange: (name: string) => void;
+  rooms: LobbyRoomSummary[];
+  connected: boolean;
+  onError: (message: string) => void;
+}
+
+const DECOR_TILES = ['1m', '9m', '1p', '9p', '1s', '9s', 'E', 'S', 'W', 'N', 'P', 'F', 'C'];
+
+export default function Lobby({ name, onNameChange, rooms, connected, onError }: LobbyProps) {
+  const [playerCount, setPlayerCount] = useState<PlayerCount>(4);
+  const [length, setLength] = useState<MatchLength>('east');
+  const [joinCode, setJoinCode] = useState('');
+  const [busy, setBusy] = useState<string | null>(null);
+  const [rulesOpen, setRulesOpen] = useState(false);
+
+  const validateName = (): string | null => {
+    const trimmed = name.trim();
+    if (!trimmed) {
+      onError('请先输入昵称');
+      return null;
+    }
+    onNameChange(trimmed);
+    savePlayerName(trimmed);
+    return trimmed;
+  };
+
+  const createRoom = async () => {
+    const nick = validateName();
+    if (!nick || busy) return;
+    setBusy('create');
+    const res = await emitAck('room:create', { name: nick, playerCount, length });
+    setBusy(null);
+    if (!res.ok) onError(res.error ?? '创建房间失败');
+  };
+
+  const quickStart = async () => {
+    const nick = validateName();
+    if (!nick || busy) return;
+    setBusy('quick');
+    const res = await emitAck('room:quickStart', { name: nick, playerCount, length });
+    setBusy(null);
+    if (!res.ok) onError(res.error ?? '快速开始失败');
+  };
+
+  const joinRoom = async (roomId: string) => {
+    const nick = validateName();
+    if (!nick || busy) return;
+    const code = roomId.trim().toUpperCase();
+    if (!code) {
+      onError('请输入房间号');
+      return;
+    }
+    setBusy(`join-${code}`);
+    const res = await emitAck('room:join', { roomId: code, name: nick });
+    setBusy(null);
+    if (!res.ok) onError(res.error ?? '加入房间失败');
+    else setJoinCode('');
+  };
+
+  const refresh = async () => {
+    await emitAck('lobby:list', {});
+  };
+
+  const onJoinCodeSubmit = (e: FormEvent) => {
+    e.preventDefault();
+    void joinRoom(joinCode);
+  };
+
+  const isSanma = playerCount === 3;
+
+  return (
+    <div className="lobby-shell">
+      <div className="bg-layer bg-seigaiha" aria-hidden="true" />
+      <div className="bg-glow bg-glow-a" aria-hidden="true" />
+      <div className="bg-glow bg-glow-b" aria-hidden="true" />
+      <div className="petals" aria-hidden="true">
+        {Array.from({ length: 10 }).map((_, i) => (
+          <span key={i} className={`petal petal-${i + 1}`} />
+        ))}
+      </div>
+
+      <header className="lobby-topbar">
+        <div className="brand">
+          <div className="brand-mark">雀</div>
+          <div className="brand-text">
+            <div className="brand-title">雀魂演武场</div>
+            <div className="brand-sub">MAHJONG SOUL · RANKED RULESET</div>
+          </div>
+        </div>
+        <div className="topbar-right">
+          <span className={`conn-pill ${connected ? 'online' : 'offline'}`}>
+            <span className="conn-dot" />
+            {connected ? '服务器已连接' : '正在连接服务器…'}
+          </span>
+          <button type="button" className="ghost-btn small" onClick={() => setRulesOpen(true)}>
+            规则说明
+          </button>
+        </div>
+      </header>
+
+      <main className="lobby-main">
+        <section className="hero">
+          <div className="hero-copy">
+            <div className="eyebrow">
+              <span className="eyebrow-line" />
+              段位场规则复刻 · 纯网页对局
+            </div>
+            <h1>
+              立直、鸣牌、和了。
+              <br />
+              <span className="gold-text">在浏览器里开一桌段位场。</span>
+            </h1>
+            <p className="hero-desc">
+              四人东风 / 半庄、三人东风 / 半庄均已支持。赤宝牌、里宝牌、拔北、立直振听、一发、岭上、抢杠与完整点数结算，
+              无需安装任何应用，打开网页即可与好友或电脑开桌。
+            </p>
+            <div className="hero-chips">
+              <span>四人 25000 原点</span>
+              <span>三人 35000 原点 · 拔北</span>
+              <span>无食替 · 有食断</span>
+              <span>击飞 / 和了止 / 加时赛</span>
+            </div>
+          </div>
+          <div className="hero-art" aria-hidden="true">
+            <div className="hero-table-disc">
+              <div className="hero-disc-ring" />
+              <div className="hero-disc-center">
+                <span>東</span>
+                <small>一局</small>
+              </div>
+            </div>
+            <div className="hero-tiles">
+              {DECOR_TILES.map((t, i) => (
+                <Tile
+                  key={t}
+                  tile={t}
+                  size="lg"
+                  className="hero-tile"
+                  style={{ '--i': i } as CSSProperties}
+                />
+              ))}
+            </div>
+            <div className="hero-caption">国士无双十三面 · 役满</div>
+          </div>
+        </section>
+
+        <section className="lobby-grid">
+          <div className="panel create-panel">
+            <div className="panel-head">
+              <div>
+                <div className="panel-kicker">CREATE ROOM</div>
+                <h2>创建房间</h2>
+              </div>
+              <div className="panel-seal">段位场</div>
+            </div>
+
+            <label className="field">
+              <span className="field-label">昵称</span>
+              <input
+                className="text-input"
+                value={name}
+                maxLength={12}
+                onChange={(e) => onNameChange(e.target.value)}
+                placeholder="输入 1–12 个字符的昵称"
+                disabled={busy !== null}
+              />
+            </label>
+
+            <div className="field">
+              <span className="field-label">对局人数</span>
+              <div className="segmented" role="group" aria-label="对局人数">
+                <button
+                  type="button"
+                  className={playerCount === 4 ? 'active' : ''}
+                  onClick={() => setPlayerCount(4)}
+                  disabled={busy !== null}
+                >
+                  <strong>四人麻将</strong>
+                  <small>标准 136 枚 · 可吃碰杠</small>
+                </button>
+                <button
+                  type="button"
+                  className={playerCount === 3 ? 'active' : ''}
+                  onClick={() => setPlayerCount(3)}
+                  disabled={busy !== null}
+                >
+                  <strong>三人麻将</strong>
+                  <small>108 枚 · 拔北 · 无吃</small>
+                </button>
+              </div>
+            </div>
+
+            <div className="field">
+              <span className="field-label">场次</span>
+              <div className="segmented compact" role="group" aria-label="场次">
+                <button
+                  type="button"
+                  className={length === 'east' ? 'active' : ''}
+                  onClick={() => setLength('east')}
+                  disabled={busy !== null}
+                >
+                  <strong>东风战</strong>
+                  <small>东 1 局 – 东 4 局</small>
+                </button>
+                <button
+                  type="button"
+                  className={length === 'south' ? 'active' : ''}
+                  onClick={() => setLength('south')}
+                  disabled={busy !== null}
+                >
+                  <strong>半庄战</strong>
+                  <small>东场 + 南场</small>
+                </button>
+              </div>
+            </div>
+
+            <div className="rule-box">
+              <div className="rule-box-head">
+                <span>{modeName({ playerCount, length })}</span>
+                <span className="rule-tag">{isSanma ? '自摸损 · 拔北' : '赤五 × 3'}</span>
+              </div>
+              <div className="rule-grid">
+                <div>
+                  <small>起始点数</small>
+                  <b>{isSanma ? '35,000' : '25,000'}</b>
+                </div>
+                <div>
+                  <small>返点</small>
+                  <b>{isSanma ? '40,000' : '30,000'}</b>
+                </div>
+                <div>
+                  <small>顺位马</small>
+                  <b>{isSanma ? '+15 / 0 / -15' : '+15 / +5 / -5 / -15'}</b>
+                </div>
+                <div>
+                  <small>不听罚符 / 本场</small>
+                  <b>{isSanma ? '2000 / 200' : '3000 / 300'}</b>
+                </div>
+              </div>
+              <p className="rule-note">
+                {isSanma
+                  ? '不使用 2万–8万；宝牌指示牌 1万 ↔ 9万；北风可拔北，每枚计 1 番并摸岭上牌，可被抢北（需有役）。'
+                  : '红 5万 / 5筒 / 5索各 1 枚；有食断、有后付、无食替；途中流局庄家连庄。'}
+              </p>
+            </div>
+
+            <div className="create-actions">
+              <button
+                type="button"
+                className="primary-btn big"
+                onClick={() => void createRoom()}
+                disabled={busy !== null || !connected}
+              >
+                {busy === 'create' ? '创建中…' : '创建房间'}
+                <span className="btn-arrow">→</span>
+              </button>
+              <button
+                type="button"
+                className="secondary-btn big"
+                onClick={() => void quickStart()}
+                disabled={busy !== null || !connected}
+              >
+                {busy === 'quick' ? '正在入座…' : '快速开始（电脑补齐）'}
+              </button>
+            </div>
+            <p className="create-hint">创建房间后，把 6 位房间号发给好友即可联机；空位可由电脑补齐。</p>
+          </div>
+
+          <div className="panel rooms-panel">
+            <div className="panel-head">
+              <div>
+                <div className="panel-kicker">OPEN TABLES</div>
+                <h2>等待中的房间</h2>
+              </div>
+              <button type="button" className="ghost-btn small" onClick={() => void refresh()}>
+                刷新列表
+              </button>
+            </div>
+
+            <form className="join-code-form" onSubmit={onJoinCodeSubmit}>
+              <input
+                className="text-input code-input"
+                value={joinCode}
+                onChange={(e) => setJoinCode(e.target.value.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 6))}
+                placeholder="输入 6 位房间号直接加入"
+                maxLength={6}
+                disabled={busy !== null}
+                aria-label="房间号"
+              />
+              <button type="submit" className="secondary-btn" disabled={busy !== null || !connected || joinCode.length === 0}>
+                {busy === `join-${joinCode}` ? '加入中…' : '加入'}
+              </button>
+            </form>
+
+            <div className="room-list">
+              {rooms.length === 0 ? (
+                <div className="empty-rooms">
+                  <div className="empty-mark">空</div>
+                  <strong>暂时没有等待中的房间</strong>
+                  <p>在左侧创建一个房间，或点击“快速开始”与电脑立即对局。</p>
+                </div>
+              ) : (
+                rooms.map((room) => (
+                  <div className="room-row" key={room.id}>
+                    <div className="room-mode-badge" data-sanma={room.rules.playerCount === 3}>
+                      <span>{room.rules.playerCount === 4 ? '四麻' : '三麻'}</span>
+                      <small>{room.rules.length === 'east' ? '东风' : '半庄'}</small>
+                    </div>
+                    <div className="room-info">
+                      <div className="room-title-line">
+                        <span className="room-code">{room.id}</span>
+                        <span className="room-mode-text">{modeShort(room.rules)}</span>
+                      </div>
+                      <div className="room-meta">
+                        房主 {room.hostName} · 玩家 {room.humans} / {room.total}
+                        {room.emptySeats > 0 ? ` · 空位 ${room.emptySeats}` : ''}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      className="join-btn"
+                      onClick={() => void joinRoom(room.id)}
+                      disabled={busy !== null || !connected || room.emptySeats <= 0}
+                    >
+                      {busy === `join-${room.id}` ? '加入中…' : '加入房间'}
+                    </button>
+                  </div>
+                ))
+              )}
+            </div>
+
+            <div className="room-panel-footer">
+              <div>
+                <span className="live-dot" />
+                房间列表实时更新
+              </div>
+              <div>房间号加入 · 最多 12 字昵称</div>
+            </div>
+          </div>
+        </section>
+      </main>
+
+      <footer className="lobby-footer">
+        <span>雀魂演武场 v0.1 · 段位场规则基线</span>
+        <span>纯网页运行，无需安装 · Docker 一键部署 · 仅供学习与技术演示</span>
+      </footer>
+
+      {rulesOpen && (
+        <div className="modal-backdrop" onClick={() => setRulesOpen(false)}>
+          <div className="rules-modal" onClick={(e) => e.stopPropagation()}>
+            <div className="modal-head">
+              <div>
+                <div className="panel-kicker">RULESET</div>
+                <h2>段位场规则基线</h2>
+              </div>
+              <button type="button" className="icon-close" onClick={() => setRulesOpen(false)} aria-label="关闭">
+                ×
+              </button>
+            </div>
+            <div className="rules-columns">
+              <div>
+                <h3>四人段位场</h3>
+                <ul>
+                  <li>起始 25,000 点，返点 30,000 点；一位必要点数 30,000。</li>
+                  <li>顺位马：一位 +15、二位 +5、三位 -5、四位 -15。</li>
+                  <li>红 5万 / 5筒 / 5索各 1 枚；有食断、有后付、无食替。</li>
+                  <li>不听罚符 3,000 点；本场 300 点（自摸每家 100）。</li>
+                  <li>听牌流局庄家连庄、不听下庄；途中流局连庄。</li>
+                  <li>击飞：点数小于 0 立即结束；0 点继续。</li>
+                  <li>东四 / 南四一位庄家且达到返点 → 和了止。</li>
+                  <li>无玩家达到返点 → 南入 / 西入；加时中有人达到返点即结束；最长至南四 / 西四强制结算。</li>
+                </ul>
+              </div>
+              <div>
+                <h3>三人段位场</h3>
+                <ul>
+                  <li>起始 35,000 点，返点 40,000 点；顺位马 +15 / 0 / -15。</li>
+                  <li>去除 2万–8万，共 108 枚；无三色同顺、三色同刻；不可吃。</li>
+                  <li>红 5筒 / 5索各 1 枚；宝牌指示牌 1万 ↔ 9万。</li>
+                  <li>北风为拔北宝牌：拔北计 1 番并摸岭上牌，不翻杠宝牌；可被抢北（需有役，不计抢杠）。</li>
+                  <li>自摸损：按四人麻将支付表，缺少的北家支付不补。</li>
+                  <li>本场 200 点；不听罚符 2,000 点；岭上牌 8 枚。</li>
+                </ul>
+              </div>
+            </div>
+            <div className="rules-footnote">
+              支持立直、两立直、一发、平和、断幺九、一杯口 / 二杯口、役牌、混全 / 纯全、一气、三色、混一色 / 清一色、
+              七对子、对对和、三暗刻、三杠子、小三元、混老头及主要役满（国士十三面、四暗刻单骑、大三元、大 / 小四喜、
+              字一色、清老头、绿一色、九莲宝灯、四杠子、天和 / 地和），并支持双倍 / 多倍役满叠加与累计役满。
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

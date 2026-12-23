@@ -1,0 +1,286 @@
+import type { CallOption, GameRules, MeldType, Tile } from './types';
+import {
+  MahjongGame,
+  type AvailableActions,
+  type FinalResultView,
+  type RoundResultView,
+} from './game';
+import { kindOf, roundLabel, sortTiles } from './tiles';
+
+export interface ClientMeldView {
+  type: MeldType;
+  tiles: Tile[];
+  kind: number;
+  from: number;
+  calledTile?: Tile;
+}
+
+export interface ClientDiscardView {
+  tile: Tile;
+  tsumogiri: boolean;
+  riichi: boolean;
+  called: boolean;
+  calledBy?: number;
+}
+
+export interface ClientPlayerView {
+  seat: number;
+  name: string;
+  isBot: boolean;
+  connected: boolean;
+  points: number;
+  wind: number;
+  dealer: boolean;
+  riichi: boolean;
+  doubleRiichi: boolean;
+  ippatsu: boolean;
+  tempFuriten: boolean;
+  riichiFuriten: boolean;
+  concealedCount: number;
+  hand: Tile[] | null;
+  drawnTile: Tile | null;
+  melds: ClientMeldView[];
+  discards: ClientDiscardView[];
+  kita: Tile[];
+  waits: number[] | null;
+  tenpai: boolean | null;
+}
+
+export interface PendingView {
+  kind: 'discard' | 'kakan' | 'kita' | 'ankan';
+  from: number;
+  tile: Tile;
+  seats: number[];
+  responded: number[];
+}
+
+export interface RoundView {
+  roundWind: number;
+  handNumber: number;
+  honba: number;
+  riichiSticks: number;
+  dealer: number;
+  turn: number;
+  doraIndicators: Tile[];
+  kanCount: number;
+  remainingLive: number;
+  rinshanRemaining: number;
+  players: ClientPlayerView[];
+  logs: string[];
+  context: 'discard' | 'calls' | 'ended';
+  pending: PendingView | null;
+  lastDiscard: { seat: number; tile: Tile } | null;
+  roundLabel: string;
+}
+
+export interface ActionsView {
+  canDiscard: boolean;
+  canTsumo: boolean;
+  tsumoPreview?: AvailableActions['tsumoPreview'];
+  canRiichi: boolean;
+  riichiDiscardKinds: number[];
+  canKyushu: boolean;
+  ankanKinds: number[];
+  kakanKinds: number[];
+  canKita: boolean;
+  calls: CallOption[];
+  waiting: boolean;
+  riichiOnlyDrawn: boolean;
+  waits: number[];
+}
+
+export type GameStage = 'discard' | 'calls' | 'roundEnded' | 'matchEnded';
+
+export interface GameStateView {
+  gameId: string;
+  rules: GameRules;
+  mySeat: number;
+  stage: GameStage;
+  round: RoundView | null;
+  actions: ActionsView;
+  roundResult: RoundResultView | null;
+  finalResult: FinalResultView | null;
+  readySeats: number[];
+  myWaits: number[];
+}
+
+export interface ViewOptions {
+  connected?: boolean[];
+  gameId?: string;
+}
+
+function emptyActionsView(): ActionsView {
+  return {
+    canDiscard: false,
+    canTsumo: false,
+    canRiichi: false,
+    riichiDiscardKinds: [],
+    canKyushu: false,
+    ankanKinds: [],
+    kakanKinds: [],
+    canKita: false,
+    calls: [],
+    waiting: false,
+    riichiOnlyDrawn: false,
+    waits: [],
+  };
+}
+
+function toActionsView(a: AvailableActions): ActionsView {
+  return {
+    canDiscard: a.canDiscard,
+    canTsumo: a.canTsumo,
+    tsumoPreview: a.tsumoPreview,
+    canRiichi: a.canRiichi,
+    riichiDiscardKinds: [...a.riichiDiscardKinds],
+    canKyushu: a.canKyushu,
+    ankanKinds: [...a.ankanKinds],
+    kakanKinds: [...a.kakanKinds],
+    canKita: a.canKita,
+    calls: a.calls.map((c) => ({ ...c })),
+    waiting: a.waiting,
+    riichiOnlyDrawn: a.riichiOnlyDrawn,
+    waits: [...a.waits],
+  };
+}
+
+function removeFirst(tiles: Tile[], tile: Tile): Tile[] {
+  const idx = tiles.indexOf(tile);
+  if (idx < 0) return [...tiles];
+  const out = [...tiles];
+  out.splice(idx, 1);
+  return out;
+}
+
+export function getGameStage(game: MahjongGame): GameStage {
+  if (game.finalResult) return 'matchEnded';
+  const r = game.round;
+  if (!r) return 'discard';
+  if (r.phase === 'ended') return 'roundEnded';
+  return r.phase;
+}
+
+export function serializeGame(game: MahjongGame, mySeat: number, opts: ViewOptions = {}): GameStateView {
+  const r = game.round;
+  const stage = getGameStage(game);
+  const ended = !r || r.phase === 'ended';
+  const actionsRaw = !ended && r ? game.getActions(mySeat) : null;
+  const actions = actionsRaw ? toActionsView(actionsRaw) : emptyActionsView();
+  const n = game.playerCount;
+
+  let roundView: RoundView | null = null;
+  if (r) {
+    const revealedBySeat = new Map<number, { hand: Tile[]; waits: number[]; tenpai: boolean }>();
+    if (r.result) {
+      for (const rev of r.result.revealed) {
+        revealedBySeat.set(rev.seat, { hand: rev.hand, waits: rev.waits, tenpai: rev.tenpai });
+      }
+    }
+
+    const players: ClientPlayerView[] = r.players.map((p) => {
+      const wind = (p.seat - r.dealer + n) % n;
+      const rev = revealedBySeat.get(p.seat);
+      let hand: Tile[] | null = null;
+      let drawnTile: Tile | null = null;
+      let waits: number[] | null = null;
+      let tenpai: boolean | null = null;
+
+      if (rev) {
+        hand = sortTiles(rev.hand);
+        waits = [...rev.waits];
+        tenpai = rev.tenpai;
+      } else if (p.seat === mySeat) {
+        const hasDrawn = r.turn === p.seat && r.phase === 'discard' && r.drawn != null ? r.drawn : null;
+        if (hasDrawn) {
+          hand = sortTiles(removeFirst(p.concealed, hasDrawn.tile));
+          drawnTile = hasDrawn.tile;
+        } else {
+          hand = sortTiles(p.concealed);
+        }
+        waits = actionsRaw?.waits ?? [];
+        tenpai = waits.length > 0;
+      }
+
+      return {
+        seat: p.seat,
+        name: game.players[p.seat].name,
+        isBot: game.players[p.seat].isBot,
+        connected: opts.connected ? Boolean(opts.connected[p.seat]) : true,
+        points: game.players[p.seat].points,
+        wind,
+        dealer: p.seat === r.dealer,
+        riichi: p.riichi,
+        doubleRiichi: p.doubleRiichi,
+        ippatsu: p.ippatsu,
+        tempFuriten: p.tempFuriten,
+        riichiFuriten: p.riichiFuriten,
+        concealedCount: p.concealed.length,
+        hand,
+        drawnTile,
+        melds: p.melds.map((m) => ({
+          type: m.type,
+          tiles: [...m.tiles],
+          kind: m.kind,
+          from: m.from,
+          calledTile: m.calledTile,
+        })),
+        discards: p.discards.map((d) => ({
+          tile: d.tile,
+          tsumogiri: d.tsumogiri,
+          riichi: d.riichi,
+          called: d.called,
+          calledBy: d.calledBy,
+        })),
+        kita: [...p.kita],
+        waits,
+        tenpai,
+      };
+    });
+
+    const pending = r.pending && r.phase === 'calls'
+      ? {
+          kind: r.pending.kind,
+          from: r.pending.from,
+          tile: r.pending.tile,
+          seats: Object.keys(r.pending.options).map(Number),
+          responded: Object.keys(r.pending.responses).map(Number),
+        }
+      : null;
+
+    roundView = {
+      roundWind: r.roundWind,
+      handNumber: r.handNumber,
+      honba: r.honba,
+      riichiSticks: game.riichiSticks,
+      dealer: r.dealer,
+      turn: r.turn,
+      doraIndicators: [...r.doraIndicators],
+      kanCount: r.kanCount,
+      remainingLive: r.liveWall.length,
+      rinshanRemaining: r.rinshan.length,
+      players,
+      logs: [...r.logs],
+      context: r.phase,
+      pending,
+      lastDiscard: r.lastDiscard ? { ...r.lastDiscard } : null,
+      roundLabel: roundLabel(r.roundWind, r.handNumber),
+    };
+  }
+
+  return {
+    gameId: opts.gameId ?? 'game',
+    rules: { ...game.rules },
+    mySeat,
+    stage,
+    round: roundView,
+    actions,
+    roundResult: r?.result ?? null,
+    finalResult: game.finalResult,
+    readySeats: [...game.readySeats].sort((a, b) => a - b),
+    myWaits: actions.waits,
+  };
+}
+
+export function kindOfTile(tile: Tile): number {
+  return kindOf(tile);
+}

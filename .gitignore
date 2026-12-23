@@ -1,0 +1,16 @@
+node_modules/
+dist/
+coverage/
+*.log
+.env
+.env.*
+!.env.example
+.shots/
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+backend/node_modules/
+backend/dist/
+frontend/node_modules/
+frontend/dist/
