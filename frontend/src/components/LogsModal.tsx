@@ -25,6 +25,7 @@ const ACTION_OPTIONS: { value: string; label: string }[] = [
   { value: 'spectator_', label: '观战相关（spectator_*）' },
   { value: 'room_settings_updated', label: '房间设置变更' },
   { value: 'game_', label: '牌局操作（game_*）' },
+  { value: 'turn_timeout', label: '思考超时自动操作' },
   { value: 'match_finished', label: '完成对局' },
   { value: 'replay_viewed', label: '查看牌谱' },
 ];

@@ -84,6 +84,9 @@ function PlayerTag({
   const riichiLabel = player.doubleRiichi ? '两立直' : '立直';
   const waits = player.seat === game.mySeat ? (game.myWaits.length > 0 ? game.myWaits : player.waits ?? []) : [];
   const showWaits = waits.length > 0 && !game.finalResult;
+  const tc = game.timeControl;
+  const showExtraTime = Boolean(tc?.enabled && !player.isBot);
+  const extraSec = showExtraTime ? Math.max(0, Math.ceil((tc.extraRemaining[player.seat] ?? 0) / 1000)) : 0;
   return (
     <div className={`player-tag ${variant === 'me' ? 'me' : 'compact'} wind-${player.wind} ${active ? 'active' : ''} ${player.connected ? '' : 'offline'}`}>
       <span className={`wind-badge wind-${player.wind} ${player.dealer ? 'dealer' : ''}`}>
@@ -103,6 +106,11 @@ function PlayerTag({
           {formatPoints(player.points)}
           <small>点</small>
         </div>
+        {showExtraTime && (
+          <div className={`tag-extra ${extraSec <= 0 ? 'empty' : ''} ${extraSec <= 5 ? 'low' : ''}`} title="整场共享的剩余额外思考时间">
+            额外 <b>{extraSec}s</b>
+          </div>
+        )}
         {variant === 'me' && showWaits && (
           <div className="tag-waits">
             听牌 <b>{kindLabels(waits)}</b>
@@ -287,6 +295,20 @@ export default function GameTable({ game, room, connected, onError, onLeave }: G
   const [riichiMode, setRiichiMode] = useState(false);
   const [showLogs, setShowLogs] = useState(false);
   const autoSentRef = useRef('');
+  const clockSkewRef = useRef(0);
+  const [clockNow, setClockNow] = useState(() => Date.now());
+
+  const tcNow = game.timeControl?.serverNow ?? 0;
+  useEffect(() => {
+    if (game.timeControl) clockSkewRef.current = game.timeControl.serverNow - Date.now();
+  }, [tcNow, game.version, game.timeControl]);
+
+  useEffect(() => {
+    setClockNow(Date.now());
+    if (!game.timeControl?.active) return;
+    const id = window.setInterval(() => setClockNow(Date.now()), 200);
+    return () => window.clearInterval(id);
+  }, [game.timeControl?.active, game.timeControl?.activeSeat, game.version]);
 
   useEffect(() => {
     setRiichiMode(false);
@@ -357,6 +379,22 @@ export default function GameTable({ game, room, connected, onError, onLeave }: G
   else if (inCalls) hudStatus = spectating ? '观战中 · 等待鸣牌 / 荣和判定…' : pendingFromMe ? '等待其他玩家回应…' : '鸣牌 / 荣和判定中…';
   else hudStatus = isMyTurn ? '你的回合' : spectating ? `观战中 · 轮到 ${r.players[r.turn]?.name ?? ''}` : `轮到 ${r.players[r.turn]?.name ?? ''}`;
 
+  const tc = game.timeControl;
+  let think: { seat: number; stage: 'base' | 'extra'; seconds: number; ratio: number } | null = null;
+  if (tc?.enabled && tc.active && tc.activeSeat != null && tc.baseDeadline != null && tc.extraDeadline != null) {
+    const now = clockNow + clockSkewRef.current;
+    const stage: 'base' | 'extra' = now < tc.baseDeadline ? 'base' : 'extra';
+    const deadline = stage === 'base' ? tc.baseDeadline : tc.extraDeadline;
+    const remaining = Math.max(0, deadline - now);
+    const total = stage === 'base' ? Math.max(1, tc.baseSeconds * 1000) : Math.max(1, tc.extraDeadline - tc.baseDeadline);
+    think = {
+      seat: tc.activeSeat,
+      stage,
+      seconds: Math.ceil(remaining / 1000),
+      ratio: Math.max(0, Math.min(1, remaining / total)),
+    };
+  }
+
   const clickTile = (tile: string, isDrawn: boolean) => {
     if (!canAct || busy) return;
     if (actions.riichiOnlyDrawn && !isDrawn) {
@@ -420,6 +458,20 @@ export default function GameTable({ game, room, connected, onError, onLeave }: G
         <div className="hud-center">
           <span className={`hud-status-dot ${isMyTurn ? 'mine' : ''} ${inCalls ? 'calls' : ''} ${spectating ? 'watching' : ''}`} />
           <span className="hud-status-text">{hudStatus}</span>
+          {think && (
+            <span
+              className={`think-chip ${think.stage} ${think.seconds <= 5 ? 'low' : ''}`}
+              title={
+                think.stage === 'base'
+                  ? `基础思考时间（每回合 ${tc.baseSeconds}s）`
+                  : `额外思考时间（正在消耗 ${r.players[think.seat]?.name ?? ''} 的整场共享额外时间池）`
+              }
+            >
+              <span className="think-chip-label">{think.stage === 'base' ? '思考' : '额外'}</span>
+              <b>{think.seconds}s</b>
+              <i style={{ width: `${Math.round(think.ratio * 100)}%` }} />
+            </span>
+          )}
         </div>
         <div className="hud-right">
           {!connected && <span className="conn-pill offline small"><span className="conn-dot" />重连中…</span>}

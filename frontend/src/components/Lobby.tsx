@@ -27,6 +27,8 @@ export default function Lobby({ user, stats, rooms, connected, onError, onOpenHi
   const [length, setLength] = useState<MatchLength>('east');
   const [password, setPassword] = useState('');
   const [allowSpectators, setAllowSpectators] = useState(true);
+  const [thinkBase, setThinkBase] = useState('10');
+  const [thinkExtra, setThinkExtra] = useState('30');
   const [joinCode, setJoinCode] = useState('');
   const [busy, setBusy] = useState<string | null>(null);
   const [rulesOpen, setRulesOpen] = useState(false);
@@ -49,6 +51,16 @@ export default function Lobby({ user, stats, rooms, connected, onError, onOpenHi
       onError('房间密码需为 4–32 位（留空表示不设密码）');
       return;
     }
+    const baseNum = Number(thinkBase);
+    const extraNum = Number(thinkExtra);
+    if (!Number.isInteger(baseNum) || baseNum < 1 || baseNum > 120) {
+      onError('每回合基础思考时间需为 1–120 秒的整数');
+      return;
+    }
+    if (!Number.isInteger(extraNum) || extraNum < 0 || extraNum > 300) {
+      onError('每人全局额外思考时间需为 0–300 秒的整数');
+      return;
+    }
     const pw = validatePassword();
     if (password && pw === null) return;
     setBusy(quick ? 'quick' : 'create');
@@ -57,6 +69,8 @@ export default function Lobby({ user, stats, rooms, connected, onError, onOpenHi
       length,
       password: password || undefined,
       allowSpectators,
+      thinkBaseSeconds: baseNum,
+      thinkExtraSeconds: extraNum,
     });
     setBusy(null);
     if (!res.ok) onError(res.error ?? (quick ? '快速开始失败' : '创建房间失败'));
@@ -341,6 +355,49 @@ export default function Lobby({ user, stats, rooms, connected, onError, onOpenHi
               </label>
             </div>
 
+            <div className="think-options">
+              <div className="think-options-head">
+                <strong>多人房间思考时间</strong>
+                <small>仅在房间内有至少 2 名人类玩家时生效；默认 10s + 30s。基础时间每回合重置，额外时间由该玩家整场共享。</small>
+              </div>
+              <div className="think-inputs">
+                <label>
+                  <span>每回合基础</span>
+                  <div className="think-input-wrap">
+                    <input
+                      type="number"
+                      min={1}
+                      max={120}
+                      step={1}
+                      value={thinkBase}
+                      onChange={(e) => setThinkBase(e.target.value)}
+                      disabled={busy !== null}
+                    />
+                    <i>秒</i>
+                  </div>
+                </label>
+                <span className="think-plus">+</span>
+                <label>
+                  <span>每人全局额外</span>
+                  <div className="think-input-wrap">
+                    <input
+                      type="number"
+                      min={0}
+                      max={300}
+                      step={1}
+                      value={thinkExtra}
+                      onChange={(e) => setThinkExtra(e.target.value)}
+                      disabled={busy !== null}
+                    />
+                    <i>秒</i>
+                  </div>
+                </label>
+                <div className="think-preview">
+                  当前：<b>{thinkBase || '?'}s + {thinkExtra || '?'}s</b>
+                </div>
+              </div>
+            </div>
+
             <div className="rule-box">
               <div className="rule-box-head">
                 <span>{modeName({ playerCount, length })}</span>
@@ -455,6 +512,9 @@ export default function Lobby({ user, stats, rooms, connected, onError, onOpenHi
                         {room.allowSpectators && (
                           <span className="room-watch-pill">可观战{room.spectatorCount > 0 ? ` · ${room.spectatorCount} 人` : ''}</span>
                         )}
+                        <span className="room-time-pill" title="多人房间思考时间（每回合基础 + 每人全局额外）">
+                          {room.thinkBaseSeconds}s+{room.thinkExtraSeconds}s
+                        </span>
                       </div>
                       <div className="room-meta">
                         房主 {room.hostName} · 玩家 {room.humans} / {room.total} · {modeShort(room.rules)}

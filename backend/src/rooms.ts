@@ -58,6 +58,43 @@ interface Spectator {
   connected: boolean;
 }
 
+export const DEFAULT_THINK_BASE_SECONDS = 10;
+export const DEFAULT_THINK_EXTRA_SECONDS = 30;
+export const MIN_THINK_BASE_SECONDS = 1;
+export const MAX_THINK_BASE_SECONDS = 120;
+export const MIN_THINK_EXTRA_SECONDS = 0;
+export const MAX_THINK_EXTRA_SECONDS = 300;
+
+interface MatchTimeState {
+  enabled: boolean;
+  baseMs: number;
+  extraMs: number;
+  extraRemainingMs: number[];
+}
+
+interface TurnClockState {
+  seat: number;
+  version: number;
+  turnStartedAt: number;
+  baseDeadline: number;
+  extraDeadline: number;
+  stage: 'base' | 'extra';
+  timers: NodeJS.Timeout[];
+}
+
+export interface TimeControlView {
+  enabled: boolean;
+  active: boolean;
+  baseSeconds: number;
+  extraSeconds: number;
+  activeSeat: number | null;
+  stage: 'base' | 'extra' | null;
+  serverNow: number;
+  baseDeadline: number | null;
+  extraDeadline: number | null;
+  extraRemaining: number[];
+}
+
 interface Room {
   id: string;
   rules: GameRules;
@@ -66,6 +103,10 @@ interface Room {
   spectators: Map<number, Spectator>;
   allowSpectators: boolean;
   passwordHash: string | null;
+  thinkBaseSeconds: number;
+  thinkExtraSeconds: number;
+  timeState: MatchTimeState | null;
+  turnClock: TurnClockState | null;
   phase: RoomPhase;
   game: MahjongGame | null;
   replay: MatchRecordDraft | null;
@@ -109,6 +150,8 @@ export interface RoomView {
   spectatorCount: number;
   allowSpectators: boolean;
   hasPassword: boolean;
+  thinkBaseSeconds: number;
+  thinkExtraSeconds: number;
   createdAt: number;
   mySeat: number;
 }
@@ -126,6 +169,8 @@ export interface LobbyRoomSummary {
   hasPassword: boolean;
   joinable: boolean;
   spectatorCount: number;
+  thinkBaseSeconds: number;
+  thinkExtraSeconds: number;
   createdAt: number;
 }
 
@@ -133,6 +178,7 @@ export interface GamePush extends GameStateView {
   roomId: string;
   advanceAt: number | null;
   version: number;
+  timeControl: TimeControlView;
 }
 
 export interface RoomServices {
@@ -163,6 +209,19 @@ function normalizePasswordInput(raw: unknown, requiredMin = 4): string | null {
   if (raw.length === 0) return null;
   if (raw.length < requiredMin || raw.length > 32) throw new HttpError(400, `房间密码需为 ${requiredMin}–32 位`);
   return raw;
+}
+
+function parseThinkSeconds(raw: unknown, fallback: number, field: 'base' | 'extra'): number {
+  if (raw === undefined || raw === null || raw === '') return fallback;
+  const n = Number(raw);
+  if (field === 'base') {
+    if (!Number.isInteger(n) || n < MIN_THINK_BASE_SECONDS || n > MAX_THINK_BASE_SECONDS) {
+      throw new HttpError(400, `每回合基础思考时间需为 ${MIN_THINK_BASE_SECONDS}–${MAX_THINK_BASE_SECONDS} 秒的整数`);
+    }
+  } else if (!Number.isInteger(n) || n < MIN_THINK_EXTRA_SECONDS || n > MAX_THINK_EXTRA_SECONDS) {
+    throw new HttpError(400, `每人全局额外思考时间需为 ${MIN_THINK_EXTRA_SECONDS}–${MAX_THINK_EXTRA_SECONDS} 秒的整数`);
+  }
+  return n;
 }
 
 export class RoomManager {
@@ -405,6 +464,8 @@ export class RoomManager {
     const rules = this.parseRules(p);
     const password = normalizePasswordInput(p.password);
     const allowSpectators = p.allowSpectators !== false;
+    const thinkBaseSeconds = parseThinkSeconds(p.thinkBaseSeconds, DEFAULT_THINK_BASE_SECONDS, 'base');
+    const thinkExtraSeconds = parseThinkSeconds(p.thinkExtraSeconds, DEFAULT_THINK_EXTRA_SECONDS, 'extra');
     const id = this.newRoomId();
     const room: Room = {
       id,
@@ -414,6 +475,10 @@ export class RoomManager {
       spectators: new Map(),
       allowSpectators,
       passwordHash: password ? hashSecret(password) : null,
+      thinkBaseSeconds,
+      thinkExtraSeconds,
+      timeState: null,
+      turnClock: null,
       phase: 'waiting',
       game: null,
       replay: null,
@@ -443,6 +508,8 @@ export class RoomManager {
       rules,
       hasPassword: Boolean(room.passwordHash),
       allowSpectators,
+      thinkBaseSeconds: room.thinkBaseSeconds,
+      thinkExtraSeconds: room.thinkExtraSeconds,
     });
     this.emitRoomState(room);
     this.emitGameStates(room);
@@ -693,6 +760,7 @@ export class RoomManager {
       summary: `对局开始 · ${room.rules.playerCount === 4 ? '四人' : '三人'}${room.rules.length === 'east' ? '东风战' : '半庄战'}`,
       payload: { rules: room.rules, players: owners.map((o) => ({ seat: o.seat, name: o.name, isBot: o.isBot })) },
     });
+    this.resetMatchClock(room);
     game.startMatch();
     this.afterTransition(room);
   }
@@ -715,10 +783,119 @@ export class RoomManager {
     game.resetMatch();
     room.phase = 'playing';
     room.lastActivity = Date.now();
+    this.resetMatchClock(room);
     this.logUser(socket, 'room_rematch', { roomId: room.id });
     void user;
     this.afterTransition(room);
     return { ok: true };
+  }
+
+  // ------------------------------------------------------------------
+  // Think-time control (multi-human rooms: base + per-player global extra pool)
+  // ------------------------------------------------------------------
+
+  private resetMatchClock(room: Room): void {
+    this.clearTurnClock(room);
+    const n = room.rules.playerCount;
+    const humanSeats = new Set<number>();
+    room.players.forEach((p, seat) => {
+      if (p && !p.isBot) humanSeats.add(seat);
+    });
+    const enabled = humanSeats.size >= 2;
+    const extraMs = room.thinkExtraSeconds * 1000;
+    room.timeState = {
+      enabled,
+      baseMs: room.thinkBaseSeconds * 1000,
+      extraMs,
+      extraRemainingMs: Array.from({ length: n }, (_, seat) => (enabled && humanSeats.has(seat) ? extraMs : 0)),
+    };
+  }
+
+  private clearTurnClock(room: Room): void {
+    const clock = room.turnClock;
+    if (clock) {
+      for (const t of clock.timers) clearTimeout(t);
+    }
+    room.turnClock = null;
+  }
+
+  private timeControlView(room: Room): TimeControlView {
+    const ts = room.timeState;
+    const clock = room.turnClock;
+    const game = room.game;
+    const n = room.rules.playerCount;
+    const enabled = Boolean(ts?.enabled);
+    const active = Boolean(
+      enabled &&
+        clock &&
+        game &&
+        game.round &&
+        game.round.phase === 'discard' &&
+        game.round.turn === clock.seat &&
+        room.version === clock.version,
+    );
+    const now = Date.now();
+    const stage: 'base' | 'extra' | null = active && clock ? (now >= clock.baseDeadline ? 'extra' : 'base') : null;
+    return {
+      enabled,
+      active,
+      baseSeconds: room.thinkBaseSeconds,
+      extraSeconds: room.thinkExtraSeconds,
+      activeSeat: active && clock ? clock.seat : null,
+      stage,
+      serverNow: now,
+      baseDeadline: active && clock ? clock.baseDeadline : null,
+      extraDeadline: active && clock ? clock.extraDeadline : null,
+      extraRemaining: (ts?.extraRemainingMs ?? new Array<number>(n).fill(0)).slice(0, n),
+    };
+  }
+
+  private startTurnClock(room: Room, seat: number, version: number): void {
+    const ts = room.timeState;
+    const game = room.game;
+    if (!ts?.enabled || !game) return;
+    this.clearTurnClock(room);
+    const now = Date.now();
+    const extraLeft = Math.max(0, ts.extraRemainingMs[seat] ?? 0);
+    const baseDeadline = now + ts.baseMs;
+    const extraDeadline = baseDeadline + extraLeft;
+    const clock: TurnClockState = {
+      seat,
+      version,
+      turnStartedAt: now,
+      baseDeadline,
+      extraDeadline,
+      stage: 'base',
+      timers: [],
+    };
+    const baseTimer = setTimeout(() => {
+      if (room.version !== version || room.turnClock !== clock) return;
+      const cur = game.round;
+      if (!cur || cur.phase !== 'discard' || cur.turn !== seat) return;
+      clock.stage = 'extra';
+      this.emitGameStates(room);
+    }, ts.baseMs);
+    const hardTimer = setTimeout(() => {
+      if (room.version !== version || room.turnClock !== clock) return;
+      const cur = game.round;
+      if (!cur || cur.phase !== 'discard' || cur.turn !== seat) return;
+      ts.extraRemainingMs[seat] = 0;
+      this.autoDiscard(room, seat, 'timeout');
+    }, ts.baseMs + extraLeft);
+    baseTimer.unref?.();
+    hardTimer.unref?.();
+    clock.timers = [baseTimer, hardTimer];
+    room.turnClock = clock;
+  }
+
+  private consumeExtraTime(room: Room, seat: number): void {
+    const ts = room.timeState;
+    const clock = room.turnClock;
+    if (!ts?.enabled || !clock || clock.seat !== seat) return;
+    const over = Date.now() - clock.baseDeadline;
+    if (over > 0) {
+      ts.extraRemainingMs[seat] = Math.max(0, ts.extraRemainingMs[seat] - over);
+    }
   }
 
   private updateSettings(socket: Socket, payload: unknown) {
@@ -727,6 +904,9 @@ export class RoomManager {
     const p = payload as Record<string, unknown>;
     let allowChanged: boolean | null = null;
     let passwordChanged = false;
+    const nextBase = parseThinkSeconds(p.thinkBaseSeconds, room.thinkBaseSeconds, 'base');
+    const nextExtra = parseThinkSeconds(p.thinkExtraSeconds, room.thinkExtraSeconds, 'extra');
+    const thinkChanged = nextBase !== room.thinkBaseSeconds || nextExtra !== room.thinkExtraSeconds;
     let nextAllow = room.allowSpectators;
     if (typeof p.allowSpectators === 'boolean') {
       nextAllow = p.allowSpectators;
@@ -740,6 +920,8 @@ export class RoomManager {
     }
     room.allowSpectators = nextAllow;
     room.passwordHash = nextPasswordHash;
+    room.thinkBaseSeconds = nextBase;
+    room.thinkExtraSeconds = nextExtra;
     room.lastActivity = Date.now();
     this.logUser(socket, 'room_settings_updated', {
       roomId: room.id,
@@ -747,6 +929,9 @@ export class RoomManager {
       allowChanged,
       passwordChanged,
       hasPassword: Boolean(room.passwordHash),
+      thinkBaseSeconds: room.thinkBaseSeconds,
+      thinkExtraSeconds: room.thinkExtraSeconds,
+      thinkChanged,
     });
     if (!room.allowSpectators && room.spectators.size > 0) {
       this.kickAllSpectators(room, '房主已关闭观战');
@@ -994,6 +1179,7 @@ export class RoomManager {
 
   private destroyRoom(room: Room, silent = false): void {
     this.clearDecisionTimers(room);
+    this.clearTurnClock(room);
     if (room.advanceTimer) clearTimeout(room.advanceTimer);
     room.advanceTimer = null;
     room.advanceAt = null;
@@ -1077,6 +1263,7 @@ export class RoomManager {
     };
     const result = game.act(seat, action);
     if (!result.ok) return { ok: false, error: result.error ?? '操作失败' };
+    this.consumeExtraTime(room, seat);
 
     this.recordReplayAction(room, seat, action, beforeCtx);
     this.logUser(socket, `game_${action.type}`, {
@@ -1095,7 +1282,7 @@ export class RoomManager {
     return { ok: true };
   }
 
-  private applyAction(room: Room, seat: number, action: GameAction, _source: 'bot' | 'timeout'): boolean {
+  private applyAction(room: Room, seat: number, action: GameAction, source: 'bot' | 'timeout'): boolean {
     const game = room.game;
     if (!game) return false;
     const rBefore = game.round;
@@ -1107,15 +1294,49 @@ export class RoomManager {
     };
     const res = game.act(seat, action);
     if (!res.ok) return false;
+    if (source === 'timeout') {
+      const rp = room.players[seat];
+      if (rp && !rp.isBot && rp.userId != null) {
+        void this.auth.logBehavior({
+          userId: rp.userId,
+          username: rp.username,
+          action: 'turn_timeout',
+          detail: {
+            roomId: room.id,
+            seat,
+            round: beforeCtx.roundWind != null ? roundLabel(beforeCtx.roundWind, beforeCtx.handNumber ?? 1) : null,
+            autoAction: action.type,
+          },
+        });
+      }
+    }
     this.recordReplayAction(room, seat, action, beforeCtx);
     if (res.changed) this.afterTransition(room);
     else this.emitGameStates(room);
     return true;
   }
 
+  private autoDiscard(room: Room, seat: number, source: 'timeout'): void {
+    const game = room.game;
+    if (!game) return;
+    const cur = game.round;
+    if (!cur || cur.phase !== 'discard' || cur.turn !== seat) return;
+    const p = cur.players[seat];
+    let tile: Tile | undefined;
+    if (cur.drawn) {
+      tile = cur.drawn.tile;
+    } else {
+      tile = p.concealed.find((t) => !(p.kuikaeForbidden ?? []).includes(this.kindOfTile(t)));
+      if (!tile) tile = p.concealed[p.concealed.length - 1];
+    }
+    if (!tile) return;
+    this.applyAction(room, seat, { type: 'discard', tile }, source);
+  }
+
   private afterTransition(room: Room): void {
     room.version += 1;
     this.clearDecisionTimers(room);
+    this.clearTurnClock(room);
     if (room.advanceTimer) clearTimeout(room.advanceTimer);
     room.advanceTimer = null;
     room.advanceAt = null;
@@ -1129,11 +1350,11 @@ export class RoomManager {
     }
 
     this.recordTransition(room);
+    // Drive before emitting so the active turn clock (think time) is included in the pushed state.
+    if (room.phase === 'playing' && game) this.drive(room);
     this.emitRoomState(room);
     this.emitGameStates(room);
     this.broadcastLobby();
-
-    if (room.phase === 'playing' && game) this.drive(room);
   }
 
   private drive(room: Room): void {
@@ -1188,21 +1409,16 @@ export class RoomManager {
         if (!cur || cur.phase !== 'discard' || cur.turn !== seat) return;
         this.applyAction(room, seat, chooseBotAction(game, seat), 'bot');
       });
+    } else if (room.timeState?.enabled) {
+      // Multi-human rooms: base think time + per-player global extra time pool.
+      this.startTurnClock(room, seat, version);
     } else {
+      // Solo / human-vs-bots rooms: generous soft auto-discard without consuming extra time.
       this.scheduleDecision(room, seat, this.config.turnTimeoutMs, () => {
         if (room.version !== version) return;
         const cur = game.round;
         if (!cur || cur.phase !== 'discard' || cur.turn !== seat) return;
-        const p = cur.players[seat];
-        let tile: Tile | undefined;
-        if (cur.drawn) {
-          tile = cur.drawn.tile;
-        } else {
-          tile = p.concealed.find((t) => !(p.kuikaeForbidden ?? []).includes(this.kindOfTile(t)));
-          if (!tile) tile = p.concealed[p.concealed.length - 1];
-        }
-        if (!tile) return;
-        this.applyAction(room, seat, { type: 'discard', tile }, 'timeout');
+        this.autoDiscard(room, seat, 'timeout');
       });
     }
   }
@@ -1405,6 +1621,8 @@ export class RoomManager {
       spectatorCount: room.spectators.size,
       allowSpectators: room.allowSpectators,
       hasPassword: Boolean(room.passwordHash),
+      thinkBaseSeconds: room.thinkBaseSeconds,
+      thinkExtraSeconds: room.thinkExtraSeconds,
       createdAt: room.createdAt,
       mySeat,
     };
@@ -1433,6 +1651,8 @@ export class RoomManager {
         hasPassword: Boolean(room.passwordHash),
         joinable: phase === 'waiting' && emptySeats > 0,
         spectatorCount: room.spectators.size,
+        thinkBaseSeconds: room.thinkBaseSeconds,
+        thinkExtraSeconds: room.thinkExtraSeconds,
         createdAt: room.createdAt,
         _order: phase === 'waiting' ? 0 : 1,
       });
@@ -1463,6 +1683,7 @@ export class RoomManager {
     const game = room.game;
     if (!game) return;
     const connected = room.players.map((p) => (p ? (p.isBot ? true : p.connected) : false));
+    const timeControl = this.timeControlView(room);
     for (let seat = 0; seat < room.players.length; seat++) {
       const rp = room.players[seat];
       if (!rp || rp.isBot || !rp.connected || !rp.socketId) continue;
@@ -1473,6 +1694,7 @@ export class RoomManager {
         roomId: room.id,
         advanceAt: room.advanceAt,
         version: room.version,
+        timeControl,
       };
       sock.emit('game:state', view);
     }
@@ -1485,6 +1707,7 @@ export class RoomManager {
         roomId: room.id,
         advanceAt: room.advanceAt,
         version: room.version,
+        timeControl,
       };
       sock.emit('game:state', view);
     }

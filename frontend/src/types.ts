@@ -198,6 +198,19 @@ export interface FinalResultView {
 
 export type GameStage = 'discard' | 'calls' | 'roundEnded' | 'matchEnded';
 
+export interface TimeControlView {
+  enabled: boolean;
+  active: boolean;
+  baseSeconds: number;
+  extraSeconds: number;
+  activeSeat: number | null;
+  stage: 'base' | 'extra' | null;
+  serverNow: number;
+  baseDeadline: number | null;
+  extraDeadline: number | null;
+  extraRemaining: number[];
+}
+
 export interface GamePush {
   gameId: string;
   roomId: string;
@@ -213,6 +226,7 @@ export interface GamePush {
   myWaits: number[];
   advanceAt: number | null;
   version: number;
+  timeControl: TimeControlView;
 }
 
 export interface RoomPlayerView {
@@ -238,6 +252,8 @@ export interface RoomView {
   spectatorCount: number;
   allowSpectators: boolean;
   hasPassword: boolean;
+  thinkBaseSeconds: number;
+  thinkExtraSeconds: number;
   createdAt: number;
   mySeat: number;
 }
@@ -255,6 +271,8 @@ export interface LobbyRoomSummary {
   hasPassword: boolean;
   joinable: boolean;
   spectatorCount: number;
+  thinkBaseSeconds: number;
+  thinkExtraSeconds: number;
   createdAt: number;
 }
 

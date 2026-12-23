@@ -5171,3 +5171,206 @@ p {
     flex-direction: column;
   }
 }
+
+/* ============================================================
+   Think-time control (base + per-player global extra pool)
+   ============================================================ */
+
+.think-options {
+  margin: 0 0 10px;
+  padding: 10px 12px;
+  border-radius: 12px;
+  background: rgba(3, 15, 21, 0.5);
+  border: 1px solid rgba(157, 182, 184, 0.14);
+}
+.think-options-head {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin-bottom: 8px;
+}
+.think-options-head strong {
+  font-size: 12.5px;
+  color: #f0ddb8;
+}
+.think-options-head small {
+  font-size: 10.5px;
+  line-height: 1.5;
+  color: #8ea8a9;
+}
+.think-inputs {
+  display: flex;
+  align-items: flex-end;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.think-inputs label {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  flex: 1;
+  min-width: 108px;
+  font-size: 10.5px;
+  color: #93adae;
+}
+.think-input-wrap {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+.think-input-wrap input {
+  width: 74px;
+  padding: 8px 10px;
+  border-radius: 9px;
+  border: 1px solid rgba(157, 182, 184, 0.25);
+  background: rgba(3, 14, 20, 0.65);
+  color: var(--cream);
+  font-size: 13px;
+  font-weight: 700;
+  outline: none;
+}
+.think-input-wrap input:focus {
+  border-color: var(--gold);
+  box-shadow: 0 0 0 2px rgba(217, 181, 109, 0.12);
+}
+.think-input-wrap i {
+  font-style: normal;
+  font-size: 11px;
+  color: #91aaab;
+}
+.think-plus {
+  padding-bottom: 8px;
+  font-size: 16px;
+  color: #c9ae76;
+}
+.think-preview {
+  margin-left: auto;
+  padding-bottom: 8px;
+  font-size: 11.5px;
+  color: #a9c0c0;
+  white-space: nowrap;
+}
+.think-preview b {
+  color: var(--gold-bright);
+  font-family: var(--font-display);
+  font-size: 13px;
+}
+.room-time-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 1.5;
+  white-space: nowrap;
+  color: #e3cfa4;
+  background: rgba(217, 181, 109, 0.08);
+  border: 1px solid rgba(217, 181, 109, 0.25);
+}
+.setting-item.span-2 {
+  grid-column: 1 / -1;
+}
+.think-edit-row {
+  align-items: flex-end;
+}
+.think-edit-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  flex: 1;
+  min-width: 150px;
+  font-size: 11px;
+  color: #93adae;
+}
+.think-edit-field .text-input {
+  padding: 8px 10px;
+  font-size: 13px;
+}
+.tag-extra {
+  margin-top: 1px;
+  font-size: 10px;
+  line-height: 1.2;
+  color: #a9d8d0;
+  white-space: nowrap;
+}
+.tag-extra b {
+  color: #d9f5ef;
+  font-weight: 700;
+}
+.tag-extra.low b {
+  color: #ffb37a;
+}
+.tag-extra.empty {
+  opacity: 0.5;
+}
+.think-chip {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 74px;
+  padding: 3px 9px 5px;
+  border-radius: 8px;
+  background: rgba(8, 36, 45, 0.86);
+  border: 1px solid rgba(111, 212, 193, 0.42);
+  color: #d9f4ee;
+  overflow: hidden;
+  line-height: 1.1;
+}
+.think-chip-label {
+  font-size: 9.5px;
+  letter-spacing: 0.5px;
+  color: #a6c3c1;
+}
+.think-chip b {
+  min-width: 24px;
+  text-align: right;
+  font-family: var(--font-display);
+  font-size: 15px;
+  font-weight: 800;
+  color: #a8eadf;
+}
+.think-chip i {
+  position: absolute;
+  left: 0;
+  bottom: 0;
+  height: 2px;
+  background: linear-gradient(90deg, #7fe0b3, #40b5aa);
+  transition: width 0.2s linear;
+}
+.think-chip.extra {
+  border-color: rgba(240, 167, 104, 0.68);
+  background: rgba(58, 35, 20, 0.9);
+  color: #ffe3c4;
+}
+.think-chip.extra .think-chip-label {
+  color: #e7bf9b;
+}
+.think-chip.extra b {
+  color: #ffcf9a;
+}
+.think-chip.extra i {
+  background: linear-gradient(90deg, #ffbd7a, #ef7f4e);
+}
+.think-chip.low {
+  animation: thinkPulse 0.9s ease-in-out infinite;
+}
+@keyframes thinkPulse {
+  0%,
+  100% {
+    box-shadow: 0 0 0 0 rgba(255, 160, 100, 0);
+  }
+  50% {
+    box-shadow: 0 0 0 3px rgba(255, 160, 100, 0.24);
+  }
+}
+
+@media (max-width: 820px) {
+  .think-preview {
+    margin-left: 0;
+  }
+  .think-inputs label {
+    min-width: 92px;
+  }
+}

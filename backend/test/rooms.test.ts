@@ -465,3 +465,224 @@ describe('socket rooms (authenticated)', () => {
     }
   });
 });
+
+describe('socket rooms: think time (base + per-player global extra pool)', () => {
+  it('defaults to 10s + 30s, validates ranges, and disables timing for solo rooms', async () => {
+    const host = await registerUser('think_def_a', '时间房主');
+    const guest = await registerUser('think_def_b', '时间客人');
+    const a = await connect(host.token);
+    const b = await connect(guest.token);
+    try {
+      // Invalid settings are rejected.
+      const bad = await emitAck<{ ok: boolean; error?: string }>(a, 'room:create', {
+        playerCount: 4,
+        length: 'east',
+        thinkBaseSeconds: 0,
+        thinkExtraSeconds: 30,
+      });
+      expect(bad.ok).toBe(false);
+      expect(bad.error).toContain('基础思考时间');
+
+      const created = await emitAck<{ ok: boolean; roomId: string }>(a, 'room:create', {
+        playerCount: 4,
+        length: 'east',
+        allowSpectators: false,
+      });
+      expect(created.ok).toBe(true);
+      const roomId = created.roomId;
+      const bViewP = waitFor<RoomView>(b, 'room:state', (r) => r.id === roomId && r.players[1]?.name === '时间客人');
+      await emitAck(b, 'room:join', { roomId });
+      const bView = await bViewP;
+      expect(bView.thinkBaseSeconds).toBe(10);
+      expect(bView.thinkExtraSeconds).toBe(30);
+
+      // Host updates think time while waiting.
+      const updatedP = waitFor<RoomView>(a, 'room:state', (r) => r.id === roomId && r.thinkBaseSeconds === 12 && r.thinkExtraSeconds === 45);
+      const upd = await emitAck<{ ok: boolean }>(a, 'room:updateSettings', {
+        roomId,
+        thinkBaseSeconds: 12,
+        thinkExtraSeconds: 45,
+      });
+      expect(upd.ok).toBe(true);
+      await updatedP;
+
+      // Invalid extra range rejected on update.
+      const badUpdate = await emitAck<{ ok: boolean; error?: string }>(a, 'room:updateSettings', {
+        roomId,
+        thinkExtraSeconds: 999,
+      });
+      expect(badUpdate.ok).toBe(false);
+
+      // Reset to defaults, start with two humans -> timing enabled with 10s + 30s.
+      const resetP = waitFor<RoomView>(a, 'room:state', (r) => r.id === roomId && r.thinkBaseSeconds === 10 && r.thinkExtraSeconds === 30);
+      await emitAck(a, 'room:updateSettings', { roomId, thinkBaseSeconds: 10, thinkExtraSeconds: 30 });
+      await resetP;
+      const aStart = waitFor<GamePush>(a, 'game:state', (g) => g.roomId === roomId && g.stage === 'discard');
+      const bStart = waitFor<GamePush>(b, 'game:state', (g) => g.roomId === roomId && g.stage === 'discard');
+      await emitAck(a, 'room:start', { roomId });
+      const [ga] = await Promise.all([aStart, bStart]);
+      expect(ga.timeControl.enabled).toBe(true);
+      expect(ga.timeControl.baseSeconds).toBe(10);
+      expect(ga.timeControl.extraSeconds).toBe(30);
+      // seat 0 (host) is dealer and thinking; seat 1 is human too; bots have no extra pool.
+      expect(ga.timeControl.active).toBe(true);
+      expect(ga.timeControl.activeSeat).toBe(0);
+      expect(ga.timeControl.extraRemaining).toEqual([30000, 30000, 0, 0]);
+      expect(ga.timeControl.baseDeadline).toBeTruthy();
+      expect(ga.timeControl.extraDeadline! - ga.timeControl.baseDeadline!).toBe(30000);
+
+      await emitAck(a, 'room:leave', {});
+      await emitAck(b, 'room:leave', {});
+    } finally {
+      a.disconnect();
+      b.disconnect();
+    }
+
+    // Solo quick-start: timing disabled.
+    const solo = await registerUser('think_solo', '单人练习');
+    const s = await connect(solo.token);
+    try {
+      const first = waitFor<GamePush>(s, 'game:state', (g) => g.stage === 'discard');
+      await emitAck(s, 'room:quickStart', { playerCount: 3, length: 'east', allowSpectators: false });
+      const gs = await first;
+      expect(gs.timeControl.enabled).toBe(false);
+      expect(gs.timeControl.active).toBe(false);
+      expect(gs.timeControl.extraRemaining).toEqual([0, 0, 0]);
+      await emitAck(s, 'room:leave', {});
+    } finally {
+      s.disconnect();
+    }
+  });
+
+  it('enters extra time after base expires, auto-discards when exhausted, and logs turn_timeout', async () => {
+    const host = await registerUser('think_to_a', '超时房主');
+    const guest = await registerUser('think_to_b', '超时客人');
+    const a = await connect(host.token);
+    const b = await connect(guest.token);
+    try {
+      const created = await emitAck<{ ok: boolean; roomId: string }>(a, 'room:create', {
+        playerCount: 4,
+        length: 'east',
+        allowSpectators: false,
+        thinkBaseSeconds: 1,
+        thinkExtraSeconds: 2,
+      });
+      expect(created.ok).toBe(true);
+      const roomId = created.roomId;
+      const bJoined = waitFor<RoomView>(b, 'room:state', (r) => r.id === roomId && r.players[1]?.name === '超时客人');
+      await emitAck(b, 'room:join', { roomId });
+      await bJoined;
+      expect((await lobbyList(a)).find((r) => r.id === roomId)).toMatchObject({ thinkBaseSeconds: 1, thinkExtraSeconds: 2 });
+
+      const aStart = waitFor<GamePush>(a, 'game:state', (g) => g.roomId === roomId && g.stage === 'discard');
+      const bStart = waitFor<GamePush>(b, 'game:state', (g) => g.roomId === roomId && g.stage === 'discard');
+      await emitAck(a, 'room:start', { roomId });
+      const [ga, gb] = await Promise.all([aStart, bStart]);
+      const baseVersion = ga.version;
+      expect(ga.timeControl).toMatchObject({
+        enabled: true,
+        active: true,
+        activeSeat: 0,
+        stage: 'base',
+        baseSeconds: 1,
+        extraSeconds: 2,
+        extraRemaining: [2000, 2000, 0, 0],
+      });
+      expect(gb.timeControl.activeSeat).toBe(0);
+      expect(gb.timeControl.extraDeadline! - gb.timeControl.baseDeadline!).toBe(2000);
+
+      const extraP = waitFor<GamePush>(
+        a,
+        'game:state',
+        (g) => g.roomId === roomId && g.version === baseVersion && g.timeControl.stage === 'extra' && g.timeControl.activeSeat === 0,
+        4000,
+      );
+      const timeoutP = waitFor<GamePush>(
+        a,
+        'game:state',
+        (g) => g.roomId === roomId && g.version > baseVersion && g.round!.players[0].discards.length >= 1,
+        7000,
+      );
+      const extraState = await extraP;
+      expect(extraState.timeControl.extraRemaining).toEqual([2000, 2000, 0, 0]);
+
+      const after = await timeoutP;
+      // Host never acted: base 1s + extra 2s exhausted -> extra pool 0 and forced tsumogiri discard.
+      expect(after.timeControl.extraRemaining[0]).toBe(0);
+      expect(after.timeControl.extraRemaining[1]).toBe(2000);
+      expect(after.round!.players[0].discards).toHaveLength(1);
+      expect(after.round!.players[0].discards[0].tsumogiri).toBe(true);
+      expect(after.round!.players[0].hand).toHaveLength(13);
+
+      // Timeout is recorded in behavior logs for the host.
+      const logs = await waitUntil(async () => {
+        const r = await api('/api/logs?action=turn_timeout&limit=10', 'GET', undefined, host.token);
+        return (r.body.logs as any[]).length > 0 ? (r.body.logs as any[]) : null;
+      });
+      const detail = JSON.parse(logs[0].detail);
+      expect(detail).toMatchObject({ roomId, seat: 0, autoAction: 'discard' });
+
+      await emitAck(a, 'room:leave', {});
+      await emitAck(b, 'room:leave', {});
+    } finally {
+      a.disconnect();
+      b.disconnect();
+    }
+  });
+
+  it('deducts only the extra time actually used and keeps the remaining pool for later turns', async () => {
+    const host = await registerUser('think_pt_a', '部分消耗房主');
+    const guest = await registerUser('think_pt_b', '部分消耗客人');
+    const a = await connect(host.token);
+    const b = await connect(guest.token);
+    try {
+      const created = await emitAck<{ ok: boolean; roomId: string }>(a, 'room:create', {
+        playerCount: 3,
+        length: 'east',
+        allowSpectators: false,
+        thinkBaseSeconds: 1,
+        thinkExtraSeconds: 3,
+      });
+      expect(created.ok).toBe(true);
+      const roomId = created.roomId;
+      const bJoined = waitFor<RoomView>(b, 'room:state', (r) => r.id === roomId && r.players[1]?.name === '部分消耗客人');
+      await emitAck(b, 'room:join', { roomId });
+      await bJoined;
+
+      const aStart = waitFor<GamePush>(a, 'game:state', (g) => g.roomId === roomId && g.stage === 'discard');
+      const bStart = waitFor<GamePush>(b, 'game:state', (g) => g.roomId === roomId && g.stage === 'discard');
+      await emitAck(a, 'room:start', { roomId });
+      const [ga] = await Promise.all([aStart, bStart]);
+      const baseVersion = ga.version;
+      expect(ga.timeControl.extraRemaining).toEqual([3000, 3000, 0]);
+
+      const extraP = waitFor<GamePush>(
+        a,
+        'game:state',
+        (g) => g.roomId === roomId && g.version === baseVersion && g.timeControl.stage === 'extra',
+        4000,
+      );
+      const extraState = await extraP;
+      await new Promise((r) => setTimeout(r, 260));
+      const me = extraState.round!.players[0];
+      const action = extraState.actions.canTsumo
+        ? { type: 'tsumo' as const }
+        : { type: 'discard' as const, tile: me.drawnTile ?? me.hand![0] };
+      const nextP = waitFor<GamePush>(b, 'game:state', (g) => g.roomId === roomId && g.version > baseVersion, 4000);
+      const actRes = await emitAck<{ ok: boolean; error?: string }>(a, 'game:action', { action });
+      expect(actRes.ok, actRes.error).toBe(true);
+      const next = await nextP;
+      const left = next.timeControl.extraRemaining[0];
+      // ~0.26s of extra was consumed; the rest of the 3s pool remains for later turns.
+      expect(left).toBeLessThan(3000);
+      expect(left).toBeGreaterThan(1200);
+      expect(next.timeControl.extraRemaining[1]).toBe(3000);
+
+      await emitAck(a, 'room:leave', {});
+      await emitAck(b, 'room:leave', {});
+    } finally {
+      a.disconnect();
+      b.disconnect();
+    }
+  });
+});

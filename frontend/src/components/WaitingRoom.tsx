@@ -15,6 +15,9 @@ export default function WaitingRoom({ room, connected, onError, onLeave }: Waiti
   const [copied, setCopied] = useState(false);
   const [editingPw, setEditingPw] = useState(false);
   const [pwDraft, setPwDraft] = useState('');
+  const [editingThink, setEditingThink] = useState(false);
+  const [thinkBaseDraft, setThinkBaseDraft] = useState('');
+  const [thinkExtraDraft, setThinkExtraDraft] = useState('');
 
   const n = room.rules.playerCount;
   const sanma = n === 3;
@@ -83,6 +86,32 @@ export default function WaitingRoom({ room, connected, onError, onLeave }: Waiti
     setPwDraft('');
   };
 
+  const saveThink = async () => {
+    if (busy) return;
+    const base = Number(thinkBaseDraft);
+    const extra = Number(thinkExtraDraft);
+    if (!Number.isInteger(base) || base < 1 || base > 120) {
+      onError('每回合基础思考时间需为 1–120 秒的整数');
+      return;
+    }
+    if (!Number.isInteger(extra) || extra < 0 || extra > 300) {
+      onError('每人全局额外思考时间需为 0–300 秒的整数');
+      return;
+    }
+    setBusy('settings');
+    const res = await emitAck('room:updateSettings', {
+      roomId: room.id,
+      thinkBaseSeconds: base,
+      thinkExtraSeconds: extra,
+    });
+    setBusy(null);
+    if (!res.ok) {
+      onError(res.error ?? '修改思考时间失败');
+      return;
+    }
+    setEditingThink(false);
+  };
+
   const leave = async () => {
     if (busy) return;
     setBusy('leave');
@@ -135,6 +164,7 @@ export default function WaitingRoom({ room, connected, onError, onLeave }: Waiti
             <div className="room-code-badges">
               <span className={room.hasPassword ? 'has-lock' : ''}>{room.hasPassword ? '已设置密码' : '无密码'}</span>
               <span>{room.allowSpectators ? `允许观战${room.spectatorCount > 0 ? ` · ${room.spectatorCount} 人` : ''}` : '禁止观战'}</span>
+              <span>{room.thinkBaseSeconds}s+{room.thinkExtraSeconds}s</span>
             </div>
           </div>
         </section>
@@ -265,7 +295,74 @@ export default function WaitingRoom({ room, connected, onError, onLeave }: Waiti
                     </div>
                   )}
                 </div>
+                <div className="setting-item span-2">
+                  <div className="setting-copy">
+                    <span>思考时间</span>
+                    <b>
+                      每回合基础 {room.thinkBaseSeconds}s + 每人全局额外 {room.thinkExtraSeconds}s
+                    </b>
+                    <small>
+                      仅当房间内有至少 2 名人类玩家时生效。每回合先用基础时间；用完后自动消耗个人额外时间池；额外时间也耗尽时自动摸切。
+                    </small>
+                  </div>
+                  {isHost && !editingThink && (
+                    <button
+                      type="button"
+                      className="secondary-btn"
+                      onClick={() => {
+                        setEditingThink(true);
+                        setThinkBaseDraft(String(room.thinkBaseSeconds));
+                        setThinkExtraDraft(String(room.thinkExtraSeconds));
+                      }}
+                      disabled={busy !== null}
+                    >
+                      修改
+                    </button>
+                  )}
+                </div>
               </div>
+              {isHost && editingThink && (
+                <div className="password-edit-row think-edit-row">
+                  <label className="think-edit-field">
+                    <span>每回合基础（秒）</span>
+                    <input
+                      className="text-input"
+                      type="number"
+                      min={1}
+                      max={120}
+                      step={1}
+                      value={thinkBaseDraft}
+                      onChange={(e) => setThinkBaseDraft(e.target.value)}
+                      disabled={busy !== null}
+                      autoFocus
+                    />
+                  </label>
+                  <label className="think-edit-field">
+                    <span>每人全局额外（秒）</span>
+                    <input
+                      className="text-input"
+                      type="number"
+                      min={0}
+                      max={300}
+                      step={1}
+                      value={thinkExtraDraft}
+                      onChange={(e) => setThinkExtraDraft(e.target.value)}
+                      disabled={busy !== null}
+                    />
+                  </label>
+                  <button type="button" className="primary-btn" onClick={() => void saveThink()} disabled={busy !== null}>
+                    保存时间
+                  </button>
+                  <button
+                    type="button"
+                    className="ghost-btn"
+                    onClick={() => setEditingThink(false)}
+                    disabled={busy !== null}
+                  >
+                    取消
+                  </button>
+                </div>
+              )}
               {isHost && editingPw && (
                 <div className="password-edit-row">
                   <input
