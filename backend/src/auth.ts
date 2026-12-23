@@ -59,6 +59,8 @@ export interface AuthServiceConfig {
   sessionDays: number;
   adminUsername: string;
   adminPassword: string;
+  loginMaxFailures?: number;
+  loginLockMs?: number;
 }
 
 interface UserRow extends RowDataPacket {
@@ -78,6 +80,14 @@ interface SessionUserRow extends UserRow {
 }
 
 const USERNAME_RE = /^[A-Za-z0-9_]{3,20}$/;
+export const PASSWORD_MIN_LENGTH = 8;
+const DUMMY_PASSWORD_HASH = hashSecret('majsoul-timing-equalizer');
+
+interface LoginFailureState {
+  count: number;
+  resetAt: number;
+  lockedUntil: number;
+}
 
 export function hashSecret(secret: string): string {
   const salt = randomBytes(16);
@@ -130,10 +140,47 @@ function toAuthUser(row: UserRow): AuthUser {
 export class AuthService {
   private db: Database;
   private config: AuthServiceConfig;
+  private loginFailures = new Map<string, LoginFailureState>();
 
   constructor(db: Database, config: AuthServiceConfig) {
     this.db = db;
     this.config = config;
+  }
+
+  private get loginMaxFailures(): number {
+    return Math.max(1, Math.floor(this.config.loginMaxFailures ?? 5));
+  }
+
+  private get loginLockMs(): number {
+    return Math.max(1000, Math.floor(this.config.loginLockMs ?? 5 * 60_000));
+  }
+
+  private loginFailureKey(username: string, meta: RequestMeta): string {
+    return `${meta.ip ?? 'unknown'}|${username.toLowerCase()}`;
+  }
+
+  private checkLoginLock(key: string, now: number): number {
+    const state = this.loginFailures.get(key);
+    if (!state) return 0;
+    if (state.lockedUntil > now) return Math.ceil((state.lockedUntil - now) / 1000);
+    if (state.resetAt <= now) this.loginFailures.delete(key);
+    return 0;
+  }
+
+  private recordLoginFailure(key: string, now: number): void {
+    if (this.loginFailures.size > 2000) {
+      for (const [k, v] of this.loginFailures) {
+        if (v.resetAt <= now && v.lockedUntil <= now) this.loginFailures.delete(k);
+      }
+    }
+    const state = this.loginFailures.get(key);
+    if (!state || state.resetAt <= now) {
+      this.loginFailures.set(key, { count: 1, resetAt: now + this.loginLockMs, lockedUntil: 0 });
+      return;
+    }
+    state.count += 1;
+    state.resetAt = now + this.loginLockMs;
+    if (state.count >= this.loginMaxFailures) state.lockedUntil = now + this.loginLockMs;
   }
 
   // ------------------------------------------------------------------
@@ -143,7 +190,8 @@ export class AuthService {
   private async createSession(userId: number, meta: RequestMeta): Promise<{ token: string; expiresAt: Date }> {
     const token = randomBytes(32).toString('hex');
     const now = new Date();
-    const expiresAt = new Date(now.getTime() + this.config.sessionDays * 24 * 60 * 60 * 1000);
+    const days = Math.min(365, Math.max(1, Math.floor(this.config.sessionDays || 30)));
+    const expiresAt = new Date(now.getTime() + days * 24 * 60 * 60 * 1000);
     await this.db.execute(
       `INSERT INTO sessions (user_id, token_hash, created_at, last_seen_at, expires_at, ip, user_agent)
        VALUES (?, ?, ?, ?, ?, ?, ?)`,
@@ -190,8 +238,8 @@ export class AuthService {
     if (!USERNAME_RE.test(username)) {
       throw new HttpError(400, '用户名需为 3–20 位字母、数字或下划线');
     }
-    if (password.length < 6 || password.length > 72) {
-      throw new HttpError(400, '密码长度需为 6–72 位');
+    if (password.length < PASSWORD_MIN_LENGTH || password.length > 72) {
+      throw new HttpError(400, `密码长度需为 ${PASSWORD_MIN_LENGTH}–72 位`);
     }
     const nickname = sanitizeNickname(body.nickname, username.slice(0, 12));
     const existing = await this.db.query<RowDataPacket[]>('SELECT id FROM users WHERE username = ? LIMIT 1', [username]);
@@ -224,9 +272,23 @@ export class AuthService {
     const username = typeof body.username === 'string' ? body.username.trim() : '';
     const password = typeof body.password === 'string' ? body.password : '';
     if (!username || !password) throw new HttpError(400, '请输入用户名和密码');
+    const attemptKey = this.loginFailureKey(username, meta);
+    const nowMs = Date.now();
+    const lockedFor = this.checkLoginLock(attemptKey, nowMs);
+    if (lockedFor > 0) {
+      await this.logBehavior({
+        username,
+        action: 'login_locked',
+        detail: { retryAfterSec: lockedFor },
+        ...meta,
+      });
+      throw new HttpError(429, `登录失败次数过多，请 ${lockedFor} 秒后再试`);
+    }
     const rows = await this.db.query<UserRow[]>('SELECT * FROM users WHERE username = ? LIMIT 1', [username]);
     const row = rows[0];
-    if (!row || !verifySecret(password, row.password_hash)) {
+    const passwordOk = verifySecret(password, row ? row.password_hash : DUMMY_PASSWORD_HASH);
+    if (!row || !passwordOk) {
+      this.recordLoginFailure(attemptKey, Date.now());
       await this.logBehavior({
         userId: row ? Number(row.id) : null,
         username,
@@ -236,6 +298,7 @@ export class AuthService {
       });
       throw new HttpError(401, '用户名或密码错误');
     }
+    this.loginFailures.delete(attemptKey);
     const now = new Date();
     await this.db.execute('UPDATE users SET last_login_at = ? WHERE id = ?', [now, row.id]);
     const session = await this.createSession(Number(row.id), meta);
@@ -284,19 +347,58 @@ export class AuthService {
   }
 
   async seedAdmin(): Promise<void> {
-    const username = this.config.adminUsername;
+    const username = this.config.adminUsername.trim();
     const password = this.config.adminPassword;
-    if (!username || !password) return;
+    if (!username) return;
+    if (password && password.length < PASSWORD_MIN_LENGTH) {
+      throw new Error(`ADMIN_PASSWORD 长度至少需要 ${PASSWORD_MIN_LENGTH} 位`);
+    }
     const rows = await this.db.query<UserRow[]>('SELECT * FROM users WHERE username = ? LIMIT 1', [username]);
     if (rows.length === 0) {
+      if (!password) {
+        throw new Error('未配置 ADMIN_PASSWORD：首次启动必须通过环境变量设置管理员密码');
+      }
       const now = new Date();
-      await this.db.execute(
+      const res = await this.db.execute(
         `INSERT INTO users (username, nickname, password_hash, role, is_guest, created_at)
          VALUES (?, ?, ?, 'admin', 0, ?)`,
         [username, sanitizeNickname('管理员', '管理员'), hashSecret(password), now],
       );
-    } else if (rows[0].role !== 'admin') {
-      await this.db.execute("UPDATE users SET role = 'admin' WHERE id = ?", [rows[0].id]);
+      await this.logBehavior({
+        userId: Number(res.insertId),
+        username,
+        action: 'admin_seeded',
+        detail: { source: 'env' },
+      });
+      return;
+    }
+
+    const row = rows[0];
+    const updates: string[] = [];
+    const params: unknown[] = [];
+    let roleChanged = false;
+    let passwordChanged = false;
+    if (row.role !== 'admin') {
+      if (!password) {
+        throw new Error(`用户 ${username} 不是管理员且未配置 ADMIN_PASSWORD，拒绝自动提升权限`);
+      }
+      updates.push("role = 'admin'");
+      roleChanged = true;
+    }
+    if (password && !verifySecret(password, row.password_hash)) {
+      updates.push('password_hash = ?');
+      params.push(hashSecret(password));
+      passwordChanged = true;
+    }
+    if (updates.length > 0) {
+      params.push(row.id);
+      await this.db.execute(`UPDATE users SET ${updates.join(', ')} WHERE id = ?`, params);
+      await this.logBehavior({
+        userId: Number(row.id),
+        username,
+        action: 'admin_account_synced',
+        detail: { roleChanged, passwordChanged },
+      });
     }
   }
 

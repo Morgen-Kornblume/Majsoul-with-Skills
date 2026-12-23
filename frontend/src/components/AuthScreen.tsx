@@ -37,8 +37,8 @@ export default function AuthScreen({ onAuthed, notice }: AuthScreenProps) {
         setError('用户名需为 3–20 位字母、数字或下划线');
         return;
       }
-      if (password.length < 6 || password.length > 72) {
-        setError('密码长度需为 6–72 位');
+      if (password.length < 8 || password.length > 72) {
+        setError('密码长度需为 8–72 位');
         return;
       }
     }
@@ -176,7 +176,7 @@ export default function AuthScreen({ onAuthed, notice }: AuthScreenProps) {
                 type="password"
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
-                placeholder={mode === 'register' ? '设置 6–72 位密码' : '输入密码'}
+                placeholder={mode === 'register' ? '设置 8–72 位密码' : '输入密码'}
                 autoComplete={mode === 'register' ? 'new-password' : 'current-password'}
                 maxLength={72}
                 disabled={busy !== null}

@@ -12,13 +12,17 @@
 前置条件：本机已启动 Docker Desktop，并可用 `docker compose`。
 
 ```bash
+cp .env.example .env
+# 编辑 .env：至少设置 MYSQL_PASSWORD、MYSQL_ROOT_PASSWORD、ADMIN_PASSWORD 三个强密码
 docker compose up -d --build
 ```
 
+> 首次启动必须完成 `.env` 配置：仓库不提供默认管理员密码或默认数据库密码；`ADMIN_PASSWORD` 至少 8 位，建议用 `openssl rand -base64 24` 生成。
+
 启动完成后（首次启动 MySQL 初始化约需 20–40 秒，backend 会自动等待数据库就绪并建表）：
 
-- **网页游戏（玩家入口）**：<http://localhost:8088>
-- 后端 API / WebSocket：<http://localhost:3001>（健康检查：`GET /api/health`，会同时检查 MySQL）
+- **网页游戏（玩家入口）**：<http://localhost:8088>（私有局域网部署时可通过 `http://<宿主机局域网IP>:8088` 访问）
+- 后端 API / WebSocket：仅绑定 `127.0.0.1:3001`（健康检查：`GET /api/health`，会同时检查 MySQL；由 nginx 同源反代访问，不直接暴露到局域网）
 - MySQL：仅绑定 `127.0.0.1:3307`（容器网络内为 `db:3306`），数据保存在命名卷 `mysql_data`
 
 ```bash
@@ -26,6 +30,14 @@ docker compose ps          # 查看 db / backend / frontend 状态（均应 heal
 docker compose logs -f     # 查看日志
 docker compose down        # 停止并移除容器（数据库数据保留在 mysql_data 卷）
 docker compose down -v     # 连同数据库数据一起清空（谨慎）
+```
+
+备份与恢复示例（私有部署建议定期执行）：
+
+```bash
+docker compose exec -T db sh -c 'mysqldump -uroot -p"$MYSQL_ROOT_PASSWORD" --single-transaction "$MYSQL_DATABASE"' > backup.sql
+# 恢复前请先停止后端写入；在已有数据库上导入：
+docker compose exec -T db sh -c 'mysql -uroot -p"$MYSQL_ROOT_PASSWORD" "$MYSQL_DATABASE"' < backup.sql
 ```
 
 部署结构：
@@ -52,22 +64,30 @@ db 容器（mysql:8.4）
    └── matches / match_players / match_events / match_replay_frames  牌谱、逐局行动日志与回放快照
 ```
 
-### 默认管理员账号
+### 管理员账号
 
-首次启动会自动创建一个管理员账号（可在 `.env` 覆盖，上线前请修改密码）：
+仓库不再内置默认管理员密码。首次启动前在 `.env` 中设置 `ADMIN_USERNAME` 与 `ADMIN_PASSWORD`（至少 8 位）：
 
 ```env
 ADMIN_USERNAME=admin
-ADMIN_PASSWORD=admin12345
+ADMIN_PASSWORD=<随机强密码，兼容 8–72 位>
 ```
 
+- 首次启动会创建管理员账号；已有同名管理员时，启动时会把其密码同步为当前 `ADMIN_PASSWORD` 的值，因此修改 `.env` 后重启 backend 即可轮换管理员密码。
+- 若全新数据库首次启动未设置 `ADMIN_PASSWORD`，后端会拒绝启动并给出明确错误。
 - 普通玩家：在「行为日志」中只能看到自己的记录；在「我的牌谱」中只能看到自己参与的对局。
 - 管理员：登录后「行为日志 · 全部」可以按用户 / 行为类型筛选全部日志；「我的牌谱」中可切换「全部牌谱」并查看任意牌谱。
 
-### 端口与镜像说明
+### 端口、网络与安全默认值
 
-- 默认网页端口为 **8088**：部分 Windows 机器的 `8080` 的 IPv4 端口会被其他程序占用，导致浏览器访问 404。可在 `.env` 中修改 `FRONTEND_PORT` / `BACKEND_PORT` / `MYSQL_PORT`。
+- 默认网页端口为 **8088**：部分 Windows 机器的 `8080` 的 IPv4 端口会被其他程序占用，导致浏览器访问 404。可在 `.env` 中修改 `FRONTEND_PORT` / `FRONTEND_BIND` / `BACKEND_PORT` / `MYSQL_PORT`。
+- `frontend` 默认监听 `0.0.0.0`，方便同一私有局域网内的好友访问；若只允许本机使用，可在 `.env` 将 `FRONTEND_BIND` 设为 `127.0.0.1`。
+- `backend` 与 `db` 只绑定宿主机 `127.0.0.1`，不向局域网暴露；浏览器只通过 nginx 同源访问 `/api` 与 `/socket.io`。
+- `CORS_ORIGIN` 默认留空（仅同源访问）；只有确实需要跨域直连后端时才填写允许的来源列表。
+- nginx 与 Express 默认发送 `Content-Security-Policy`、`X-Content-Type-Options`、`X-Frame-Options`、`Referrer-Policy`、`Permissions-Policy`、`Cache-Control: no-store` 等安全响应头。
+- 认证接口按 IP 限流；同一 IP + 账号连续登录失败达到 `LOGIN_MAX_FAILURES`（默认 5）后锁定 `LOGIN_LOCK_MS`（默认 5 分钟）；失败/锁定事件会记录到行为日志。
 - 默认 Node / nginx 镜像使用 `docker.m.daocloud.io` 镜像源；MySQL 复用本机已有的 `mysql:8` 镜像。若你的网络可直接访问 Docker Hub，可在 `.env` 中改为官方镜像名。完整配置见 [.env.example](.env.example)。
+- 更完整的私有部署安全清单、可选 HTTPS 方案与已知非公网硬化边界见 [SECURITY.md](SECURITY.md)。
 
 ---
 
@@ -153,7 +173,8 @@ ADMIN_PASSWORD=admin12345
 | 吃 | 不可吃 |
 | 拔北 | 每枚计 1 番并摸 1 枚岭上牌，不翻杠宝牌；可被抢北（需有役，不计抢杠）；破一发 / 地和 / 两立直；碰后不可立即拔北；立直后仅可拔摸到的北 |
 | 自摸损 | 荣和点数与四人麻将相同；自摸按四人支付表计算，缺少的北家份额不补 |
-| 岭上牌 | 8 枚（王牌 18 枚 = 8 岭上 + 5 表指示牌 + 5 里指示牌） |
+| 牌山 / 王牌 | 活牌 94 枚（配牌后剩 54 摸）+ 王牌 14 枚（8 岭上 + 3 组表里宝牌指示牌）；第 4 / 5 组杠宝牌由开杠 / 拔北时从活牌补入王牌，杠宝牌与里宝牌指示牌始终成对 |
+| 立直条件 | 牌山剩余 ≥ 3 枚（四麻为 ≥ 4 枚） |
 | 本场 / 不听罚符 | 200 点 / 本（自摸每家 100）；不听罚符合计 2,000 点（流局满贯时同样被替代） |
 | 途中流局 | 九种九牌、四杠散了（三人无北家，不设四风连打 / 四家立直） |
 
@@ -168,12 +189,14 @@ ADMIN_PASSWORD=admin12345
 
 ### 通用流程
 
-- 洗牌、配牌、牌山与王牌（含岭上牌、表 / 里宝牌指示牌）。
+- 洗牌、配牌、牌山与王牌（含岭上牌、表 / 里宝牌指示牌）；四麻活牌 122 + 王牌 14（4 岭上 + 5 对指示牌），三麻活牌 94 + 王牌 14（8 岭上 + 3 对指示牌，额外杠宝牌由被移入王牌的活牌提供）。
 - 鸣牌优先级：**荣和 > 碰 / 明杠 > 吃**；同优先级按离打牌者较近者优先；多家荣和全部结算。
-- 立直：门清、听牌、点数 ≥ 1000、牌山剩余 ≥ 4 枚；第一巡无人鸣牌时立直为两立直；立直后暗杠 / 加杠仅在听牌不变时允许。
+- 立直：门清、听牌、点数 ≥ 1000、牌山剩余 ≥ 4 枚（三麻 ≥ 3 枚）；立直宣言牌可以被吃 / 碰 / 明杠（会破一发，立直仍成立）；宣言牌放铳时立直不成立、退回 1000 点且不收供托；第一巡无人鸣牌时立直为两立直；立直后暗杠 / 加杠仅在听牌不变时允许。
+- 海底牌：牌山已空时的最后一张弃牌不可被吃 / 碰 / 明杠，只能荣和（河底捞鱼）。
 - 振听：牌河含任意听牌 → 永久振听；同巡见逃（含选择鸣牌代替荣和）→ 临时振听至下次自摸；立直后见逃 → 立直振听。
-- 暗杠 / 明杠 / 加杠：翻杠宝牌、摸岭上牌、破一发；第 4 杠由多人开出时流局（同一人四杠继续，可四杠子）。
-- 抢杠（加杠）计 1 番；抢北不计抢杠但必须有其他役；国士无双单骑可抢暗杠（国士十三面不可抢暗杠）。
+- 暗杠 / 明杠 / 加杠：摸岭上牌、破一发；第 4 杠由多人开出时流局（同一人四杠继续，可四杠子）。杠宝牌：暗杠立即翻开；明杠 / 加杠在摸岭上牌并打出后翻开（若岭上开花则不翻出本杠的新杠宝牌）；三麻拔北不翻杠宝牌。
+- 抢杠（加杠）计 1 番；加杠被抢时原杠不成立，仍处于一发巡时“抢杠 + 一发”可复合；抢北不计抢杠但必须有其他役；国士无双（单骑或十三面听）均可抢暗杠，十三面听为双倍役满。
+- 包牌（责任支付）：大三元（第三组三元牌被碰 / 明杠确定）、大四喜（第四组风牌被碰 / 明杠确定）适用；自摸由包牌者全额支付，另家放铳由包牌者与放铳者各半支付；复合役满仅对包牌役满部分责任支付，本场由包牌者承担；包牌后立即大明杠岭上开花按普通自摸处理。
 - 一发、海底摸月 / 河底捞鱼 / 岭上开花 / 天和 / 地和；双倍 / 多倍役满叠加；累计役满（13 番以上，单倍役满）。
 
 ### 役种与点数
@@ -193,8 +216,8 @@ ADMIN_PASSWORD=admin12345
 
 ### 账号与会话
 
-- 注册：用户名 3–20 位字母 / 数字 / 下划线，密码 6–72 位；密码使用 `scrypt` + 随机盐哈希后入库，永不保存明文。
-- 登录：成功创建随机会话令牌；数据库只存令牌的 SHA-256 哈希；默认 30 天有效，可退出登录吊销。
+- 注册：用户名 3–20 位字母 / 数字 / 下划线，密码 8–72 位；密码使用 `scrypt` + 随机盐哈希后入库，永不保存明文。
+- 登录：成功创建随机会话令牌；数据库只存令牌的 SHA-256 哈希；默认 30 天有效，可退出登录吊销；同一 IP + 账号连续失败达到上限会临时锁定。
 - 游客：一键创建 `guest_*` 账号并登录，记录与行为日志同样入库。
 - Socket.IO 握手必须携带有效 `token`，否则拒绝连接；断线重连沿用同一会话令牌恢复座位 / 观战席位。
 
@@ -202,7 +225,8 @@ ADMIN_PASSWORD=admin12345
 
 记录字段：`user_id`、`username`、`action`、`detail(JSON)`、`ip`、`user_agent`、`created_at`。当前埋点包括：
 
-- 账号：`register`、`login_success`（含方式）、`login_failed`（区分用户不存在 / 密码错误）、`guest_login`、`logout`
+- 账号：`register`、`login_success`（含方式）、`login_failed`（区分用户不存在 / 密码错误）、`login_locked`（登录失败锁定）、`guest_login`、`logout`；认证限流触发时记录 `auth_rate_limited`
+- 管理员引导：`admin_seeded`（首次由环境变量创建）、`admin_account_synced`（环境变量修改了管理员密码或角色）
 - 房间：`room_create`、`room_quick_start`、`room_join` / `room_join_failed`（不存在 / 已开局 / 密码错误 / 已满）、`room_quick_join` / `room_quick_join_failed`、`room_add_bot`、`room_remove_bot`、`room_start`、`room_rematch`、`room_settings_updated`、`room_leave`
 - 观战：`spectator_join` / `spectator_join_failed`（未开启 / 密码错误 / 不存在）、`spectator_leave`
 - 牌局：`game_discard`、`game_call`、`game_pass`、`game_tsumo`、`game_ankan`、`game_kakan`、`game_kita`、`game_kyushu`、`game_ready`
@@ -252,7 +276,8 @@ Socket.IO 事件：`lobby:list / lobby:rooms`、`room:create / join / quickStart
 backend/                      TypeScript 后端（Node 24 + Express + Socket.IO + MySQL）
   src/
     db.ts                     MySQL 连接池、重试、建表（users/sessions/behavior_logs/matches/...）
-    auth.ts                   scrypt 密码、会话令牌、登录 API 逻辑、行为日志、scrypt 房间密码工具
+    auth.ts                   scrypt 密码、会话令牌、登录 API 逻辑、登录失败锁定、行为日志、scrypt 房间密码工具
+    rateLimit.ts              认证接口固定窗口限流器（单进程内存）
     history.ts                牌谱草稿 / 事件与回放快照写入 / 牌谱、回放与统计查询
     tiles.ts                  牌定义、赤宝牌、宝牌映射、牌山构建、洗牌
     hand.ts                   标准型 / 七对子 / 国士牌型枚举、听牌、向听数
@@ -262,7 +287,7 @@ backend/                      TypeScript 后端（Node 24 + Express + Socket.IO 
     view.ts                   按座位 / 观战生成脱敏视图；生成回放用全信息快照
     rooms.ts                  房间、大厅、密码、观战、一键加入、思考计时、计时器、机器人驱动、断线重连、牌谱采集
     server.ts / index.ts      REST + Socket.IO 入口（含 token 鉴权中间件）
-  test/                       55 项 Vitest 测试（含真实 MySQL 集成测试）
+  test/                       76 项 Vitest 测试（含真实 MySQL 集成测试）
   Dockerfile                  多阶段构建（node:24-alpine）
 
 frontend/                     React 18 + Vite + TypeScript 纯静态网页
@@ -277,8 +302,12 @@ frontend/                     React 18 + Vite + TypeScript 纯静态网页
     components/ReplayModal.tsx    逐帧回放播放器（播放控制、倍速、时间轴、视角切换、全明牌桌面）
     components/LogsModal.tsx      行为日志查询与详情
     socket.ts / types.ts / lib/tiles.ts / styles.css
-  nginx.conf                  SPA 静态托管 + Socket.IO / API 反向代理
+  nginx.conf                  SPA 静态托管 + Socket.IO / API 反向代理 + 安全响应头
+  security-headers.conf      nginx 公共安全响应头（CSP / nosniff / frame-ancestors 等）
   Dockerfile                  多阶段构建（node:24-alpine → nginx:1.27-alpine）
+
+SECURITY.md                  私有部署安全清单、已实现措施与已知边界
+.github/workflows/ci.yml     CI：typecheck + 76 项后端测试 + 前后端构建
 
 docker-compose.yml            db（mysql:8）+ backend + frontend，健康检查与依赖编排
 ```
@@ -295,12 +324,12 @@ docker-compose.yml            db（mysql:8）+ backend + frontend，健康检查
 ## 本地开发（可选）
 
 ```bash
-# 终端 1：只启动 MySQL（127.0.0.1:3307）
+# 首次需准备 .env（至少设置 MYSQL_PASSWORD / MYSQL_ROOT_PASSWORD / ADMIN_PASSWORD）
 docker compose up -d db
 
-# 终端 2：启动后端开发服务（需要 DB_HOST=127.0.0.1、DB_PORT=3307 等环境变量）
+# 终端 2：启动后端开发服务（数据库账号密码请与 .env 保持一致）
 npm --prefix backend install
-DB_HOST=127.0.0.1 DB_PORT=3307 DB_USER=majsoul DB_PASSWORD=majsoul_pass DB_NAME=majsoul_skills npm run dev:backend
+DB_HOST=127.0.0.1 DB_PORT=3307 DB_USER=majsoul DB_PASSWORD=<你的 MYSQL_PASSWORD> DB_NAME=majsoul_skills ADMIN_PASSWORD=<你的 ADMIN_PASSWORD> npm run dev:backend
 
 # 终端 3：启动 Vite 开发服务（:5173，代理 /socket.io 与 /api 到 :3001）
 npm --prefix frontend install
@@ -310,22 +339,25 @@ npm run dev:frontend
 ### 测试与构建
 
 ```bash
-docker compose up -d db    # 集成测试需要 MySQL 测试实例（127.0.0.1:3307，root 密码 majsoul_root）
-npm test                   # 后端 55 项测试：计分 / 规则定向 / 对局模拟 / API / Socket.IO 房间与思考计时
+docker compose up -d db    # 集成测试需要 MySQL 测试实例（127.0.0.1:3307）
+# 若 root 密码不是默认值，请设置 TEST_DB_ROOT_PASSWORD；默认测试库按 127.0.0.1:3307 / root 连接
+npm test                   # 后端 76 项测试：计分 / 规则定向 / 审计修复 / 对局模拟 / API / Socket.IO / 安全
 npm run typecheck          # 前后端 TypeScript 类型检查
 npm run build              # 后端 tsup + 前端 tsc & vite build
 ```
 
 测试覆盖重点：
 
-- 牌山构建（136 / 108 枚、赤宝牌、三人宝牌 1万↔9万）、向听 / 听牌。
-- 计分：平和、断幺九、七对子、一杯口 / 二杯口、役牌、混全 / 纯全、混一色 / 清一色、三暗刻 / 对对和、双倍役满、累计役满、四人 / 三人自摸损、本场、多家荣和支付。
+- 牌山构建（136 / 108 枚、赤宝牌、三人宝牌 1万↔9万）、向听 / 听牌；三麻 94 活牌 + 14 王牌、54 摸、额外杠宝牌来源。
+- 计分：平和、断幺九、七对子、一杯口 / 二杯口、役牌、混全 / 纯全、混一色 / 清一色、三暗刻 / 对对和、双倍役满、累计役满、四人 / 三人自摸损、本场、多家荣和支付、大三元 / 大四喜包牌（自摸 / 荣和 / 复合役满 / 本场 / 三麻）。
 - 定向规则：无吃（三人）、永久振听、双响与供托归属、两立直 + 一发 + 里宝牌、暗杠、拔北、抢北、抢杠、流局罚符与连庄、**流局满贯（单人 / 庄家 / 多家 / 被鸣牌取消 / 三人自摸损）**、和了止、南入、加时结束、上限强制结算、击飞、同点顺位、终局供托。
+- 审计修复回归：立直宣言牌可被鸣且破一发、宣言牌放铳立直不成立并退供托、海底牌禁止吃碰杠、暗杠立即翻 / 明杠与加杠延后翻杠宝牌、国士十三面与单骑抢暗杠、抢加杠 + 一发、三麻立直剩余牌阈值、大三元包牌触发与支付。
 - 整场模拟：多随机种子下四人东风 / 半庄、三人东风 / 半庄机器人完整对局，点数守恒 100,000 / 105,000。
-- 账号与 API：注册 / 重复用户名 / 参数校验、登录成功与失败、退出吊销、游客登录、`/me` 战绩；行为日志的本人可见与管理员全量 / 筛选；牌谱列表、详情、参与者 / 管理员权限控制、统计更新、查看牌谱日志。
+- 账号与 API：注册 / 重复用户名 / 参数校验、密码 8 位下限、登录成功与失败、登录失败锁定与解锁、退出吊销、游客登录、`/me` 战绩；行为日志的本人可见与管理员全量 / 筛选；牌谱列表、详情、参与者 / 管理员权限控制、统计更新、查看牌谱日志。
 - 回放：完整对局落库后生成逐帧全信息快照；首帧为 `handStart`（庄家 14 张 / 闲家 13 张、牌山 69 张、宝牌指示牌）；相邻快照不重复；包含 `roundEnd`（手牌 / 役种 / 点数结果）与 `matchEnd`（终局顺位）；普通牌谱详情不夹带快照；非参与者读取回放返回 403；无快照的旧牌谱回放接口返回空帧。
 - 联机：带登录态的建房 / 加入 / 补电脑 / 开局 / 手牌脱敏、单人完整东风战 + 牌谱落库 + 再来一局、断线重连、**房间密码（加入 / 观战 / 错误密码 / 设置）**、**一键加入跳过带密码房间与成功匹配**、**观战只读与房主关闭观战踢出**。
 - 思考时间：默认值 `10s+30s` 与范围校验、等待室修改、单人不启用；基础超时自动进入额外阶段、额外耗尽自动摸切并记录 `turn_timeout`；部分消耗仅扣除实际使用的额外时间并保留剩余额度。
+- 安全：安全响应头与无默认通配 CORS、显式 CORS 白名单、管理员密码必需与启动时轮换、认证按 IP 限流与 `Retry-After`、登录失败锁定与行为日志。
 
 ---
 
@@ -333,21 +365,24 @@ npm run build              # 后端 tsup + 前端 tsc & vite build
 
 | 变量 | 默认值 | 说明 |
 | --- | --- | --- |
+| `FRONTEND_BIND` | `0.0.0.0` | 网页前端宿主机监听地址；仅本机访问可设为 `127.0.0.1` |
 | `FRONTEND_PORT` | `8088` | 网页对外端口（宿主机）；8080 可能被占用 |
-| `BACKEND_PORT` | `3001` | 后端 API / WebSocket 对外端口 |
+| `BACKEND_PORT` | `3001` | 后端 API / WebSocket 端口（仅绑定宿主机 `127.0.0.1`，经 nginx 反代） |
 | `MYSQL_PORT` | `3307` | MySQL 映射到宿主机 `127.0.0.1` 的端口 |
 | `MYSQL_DATABASE` | `majsoul_skills` | 数据库名 |
-| `MYSQL_USER` / `MYSQL_PASSWORD` | `majsoul` / `majsoul_pass` | 应用数据库账号 |
-| `MYSQL_ROOT_PASSWORD` | `majsoul_root` | MySQL root 密码（集成测试也使用） |
+| `MYSQL_USER` / `MYSQL_PASSWORD` | `majsoul` / 必填 | 应用数据库账号；`.env` 中必须设置密码 |
+| `MYSQL_ROOT_PASSWORD` | 必填 | MySQL root 密码（集成测试默认按 `majsoul_root` 连接，可按 `TEST_DB_ROOT_PASSWORD` 覆盖） |
 | `MYSQL_IMAGE` | `mysql:8` | MySQL 镜像 |
-| `ADMIN_USERNAME` / `ADMIN_PASSWORD` | `admin` / `admin12345` | 首次启动自动创建 / 提升的管理员账号，上线前请修改 |
-| `AUTH_SESSION_DAYS` | `30` | 登录会话有效天数 |
+| `ADMIN_USERNAME` / `ADMIN_PASSWORD` | `admin` / 必填 | 管理员账号与密码（至少 8 位）；首次启动创建，之后启动会把已有管理员密码同步为该值 |
+| `AUTH_SESSION_DAYS` | `30` | 登录会话有效天数（1–365） |
+| `AUTH_RATE_LIMIT_MAX` / `AUTH_RATE_LIMIT_WINDOW_MS` | `60` / `60000` | 每个 IP 在登录 / 注册 / 游客接口上的固定窗口限流 |
+| `LOGIN_MAX_FAILURES` / `LOGIN_LOCK_MS` | `5` / `300000` | 同一 IP + 账号连续登录失败锁定阈值与锁定时长（毫秒） |
 | `BOT_DELAY_MS` | `650` | 电脑行动延迟（毫秒） |
 | `RESULT_DELAY_MS` | `8000` | 结算后自动进入下一局的等待时间 |
 | `CALL_TIMEOUT_MS` | `15000` | 人类鸣牌 / 荣和回应超时（自动跳过） |
 | `TURN_TIMEOUT_MS` | `30000` | 单人对局 / 未启用思考计时房间的出牌自动摸切兜底超时（多人房间使用房间自身的 `基础 + 额外` 设置，默认 10s + 30s） |
 | `RECONNECT_GRACE_MS` | `25000` | 断线后由电脑接管 / 移除观战席的等待时间 |
-| `CORS_ORIGIN` | `*` | 后端允许的跨域来源；经 nginx 同源代理时无需修改 |
+| `CORS_ORIGIN` | 空（仅同源） | 后端允许的跨域来源；经 nginx 同源代理时无需设置，只有跨域直连后端时才填写 |
 | `NODE_IMAGE` / `NGINX_IMAGE` | 镜像源 | 基础镜像，可按网络环境覆盖 |
 
 ---
@@ -356,8 +391,9 @@ npm run build              # 后端 tsup + 前端 tsc & vite build
 
 - 房间与进行中的对局仍是**内存态**：重启后端会丢失未完成的对局与房间；已完成的牌谱、账号、会话、行为日志保存在 MySQL 数据卷中，重启后保留。
 - 回放为**逐动作全信息快照**（每次桌面状态变化一帧），不是视频；在回放功能上线前录制的旧牌谱没有逐帧帧数据，只能查看结构化牌谱详情与行动日志；上线后完成的对局均支持逐帧回放。
-- 管理员账号由环境变量在启动时创建；修改 `ADMIN_PASSWORD` 不会覆盖已存在账号的旧密码，如需重置请直接操作数据库或更换用户名。
+- 管理员密码以 `.env` 的 `ADMIN_PASSWORD` 为准，重启 backend 时会同步到已有管理员账号；普通注册用户尚未提供自助改密 / 找回密码页面。
+- 私有部署默认使用 HTTP（适合可信局域网 / 本机）；未内置 TLS 终止与公网级防护（CAPTCHA、WAF、分布式限流、多进程会话共享等）。如局域网不可信，请在 frontend 前放置 Caddy / Traefik 等 HTTPS 反向代理，详见 [SECURITY.md](SECURITY.md)。
 - 无公开匹配队列、排位 PT / 段位升降级、好友系统、聊天 / 表情、语音；观战为实时桌面视角，不支持弹幕或复盘控制条。
-- 规则边界：未实现包牌（责任支付）、人和与地方古役；流局满贯按雀魂「按流局处理」实现。
+- 规则边界：未实现人和与地方古役；流局满贯按雀魂「按流局处理」实现；包牌按雀魂规则对大三元 / 大四喜生效（四杠子不包牌）。
 - 电脑玩家为轻量启发式 AI，会立直、鸣牌、拔北、暗杠 / 加杠，但不做高阶防守读牌。
 - 2D 界面按桌面浏览器（1280×800 舞台等比缩放）设计；窄屏可缩放显示但体验以桌面端为主。

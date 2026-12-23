@@ -372,7 +372,7 @@ describe('socket rooms (authenticated)', () => {
       const g1 = await firstState;
       expect(g1.mySeat).toBe(0);
       expect(g1.rules.playerCount).toBe(3);
-      expect(g1.round!.remainingLive).toBe(50);
+      expect(g1.round!.remainingLive).toBe(54);
       expect(g1.round!.players[0].hand).toHaveLength(13);
       expect(g1.round!.players[0].drawnTile).toBeTruthy();
     } finally {

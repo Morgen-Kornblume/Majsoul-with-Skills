@@ -22,11 +22,15 @@ export interface ServerConfig {
   adminUsername: string;
   adminPassword: string;
   sessionDays: number;
+  authRateLimitMax: number;
+  authRateLimitWindowMs: number;
+  loginMaxFailures: number;
+  loginLockMs: number;
 }
 
 export const DEFAULT_CONFIG: ServerConfig = {
   port: 3001,
-  corsOrigin: '*',
+  corsOrigin: '',
   botDelayMs: 650,
   resultDelayMs: 8000,
   callTimeoutMs: 15000,
@@ -35,8 +39,12 @@ export const DEFAULT_CONFIG: ServerConfig = {
   roomIdleCleanupMs: 30 * 60 * 1000,
   sweepIntervalMs: 60 * 1000,
   adminUsername: 'admin',
-  adminPassword: 'admin12345',
+  adminPassword: '',
   sessionDays: 30,
+  authRateLimitMax: 60,
+  authRateLimitWindowMs: 60_000,
+  loginMaxFailures: 5,
+  loginLockMs: 5 * 60_000,
 };
 
 export type RoomPhase = 'waiting' | 'playing' | 'finished';
@@ -269,8 +277,11 @@ export class RoomManager {
 
   private metaOf(socket: Socket): RequestMeta {
     const ua = socket.handshake.headers['user-agent'];
+    const fwd = socket.handshake.headers['x-forwarded-for'];
+    const ip =
+      typeof fwd === 'string' && fwd.length > 0 ? fwd.split(',')[0].trim() : socket.handshake.address;
     return {
-      ip: socket.handshake.address?.slice(0, 64),
+      ip: ip?.slice(0, 64),
       userAgent: typeof ua === 'string' ? ua.slice(0, 255) : undefined,
     };
   }

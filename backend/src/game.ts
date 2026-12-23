@@ -11,7 +11,9 @@ import type {
 } from './types';
 import { ruleConstants } from './types';
 import {
+  DRAGON_KINDS,
   NORTH_KIND,
+  WIND_KINDS,
   buildWall,
   isOrphan,
   isWind,
@@ -32,7 +34,7 @@ import {
 } from './hand';
 import {
   describeScore,
-  isKokushiSingleWait,
+  isKokushi,
   scoreHand,
   scoreNagashiMangan,
   type ScoreContext,
@@ -89,6 +91,15 @@ export interface RevealedHand {
 export type AbortiveReason = 'nine-terminals' | 'four-winds' | 'four-riichi' | 'four-kans';
 export type RonVia = 'discard' | 'chankan' | 'robbing-kita' | 'robbing-ankan';
 export type EndReasonCode = 'tobi' | 'agari-yame' | 'scheduled' | 'extension' | 'max-extension';
+export type PaoYaku = 'daisangen' | 'daisuushii';
+
+export interface PaoInfo {
+  seat: number;
+  from: number;
+  yaku: PaoYaku;
+  viaMinkan: boolean;
+  kanCount: number;
+}
 
 export interface NextRoundInfo {
   roundWind: number;
@@ -140,9 +151,17 @@ export interface RoundState {
   dealer: number;
   liveWall: Tile[];
   rinshan: Tile[];
+  /** Dora/ura indicator pairs physically reserved in the dead wall (4p: 5 pairs; sanma: 3 pairs). */
   doraTiles: Tile[];
+  /** Sanma only: live-wall tiles shifted into the dead wall on each kan/kita, used for extra kan dora pairs. */
+  shiftedDead: Tile[];
   doraIndicators: Tile[];
   uraIndicators: Tile[];
+  /** Number of kan dora pairs revealed beyond the initial pair. */
+  doraRevealed: number;
+  /** Kan dora pairs deferred until after the rinshan discard (daiminkan / kakan). */
+  pendingKanDora: number;
+  pao: (PaoInfo | null)[];
   players: RoundPlayerState[];
   turn: number;
   phase: RoundPhase;
@@ -337,7 +356,7 @@ export class MahjongGame {
     const dead = wall.slice(c.liveWallSize);
     const liveWall = wall.slice(0, c.liveWallSize);
     const rinshan = dead.slice(0, c.rinshanCount);
-    const doraTiles = dead.slice(c.rinshanCount, c.rinshanCount + 10);
+    const doraTiles = dead.slice(c.rinshanCount);
 
     const rps: RoundPlayerState[] = [];
     for (let seat = 0; seat < n; seat++) {
@@ -377,8 +396,12 @@ export class MahjongGame {
       liveWall,
       rinshan,
       doraTiles,
+      shiftedDead: [],
       doraIndicators: [doraTiles[0]],
       uraIndicators: [doraTiles[1]],
+      doraRevealed: 0,
+      pendingKanDora: 0,
+      pao: new Array<PaoInfo | null>(n).fill(null),
       players: rps,
       turn: this.dealer,
       phase: 'discard',
@@ -507,7 +530,15 @@ export class MahjongGame {
 
     let canRiichi = false;
     const riichiDiscardKinds: number[] = [];
-    if (!p.riichi && !p.doubleRiichi && closed && drawn && this.players[seat].points >= 1000 && r.liveWall.length >= 4) {
+    const riichiMinWall = this.riichiWallMinimum();
+    if (
+      !p.riichi &&
+      !p.doubleRiichi &&
+      closed &&
+      drawn &&
+      this.players[seat].points >= 1000 &&
+      r.liveWall.length >= riichiMinWall
+    ) {
       const seen = new Set<number>();
       for (const t of p.concealed) {
         const k = kindOf(t);
@@ -703,6 +734,10 @@ export class MahjongGame {
   // Scoring contexts
   // ------------------------------------------------------------------
 
+  private riichiWallMinimum(): number {
+    return this.constants.sanma ? 3 : 4;
+  }
+
   private buildScoreContext(
     seat: number,
     winTile: Tile,
@@ -721,6 +756,11 @@ export class MahjongGame {
   ): ScoreContext {
     const r = this.round!;
     const p = r.players[seat];
+    let pao = r.pao[seat];
+    if (pao && opts.tsumo && opts.rinshan && pao.viaMinkan && pao.kanCount === r.kanCount) {
+      // Mahjong Soul: a rinshan win immediately after the pao-triggering daiminkan is paid as a normal tsumo.
+      pao = null;
+    }
     return {
       rules: this.rules,
       concealedWithWin: opts.concealedWithWin,
@@ -745,6 +785,7 @@ export class MahjongGame {
       doraIndicators: r.doraIndicators,
       uraIndicators: r.uraIndicators.slice(0, r.doraIndicators.length),
       honba: r.honba,
+      pao: pao ? { from: pao.from, yaku: pao.yaku } : null,
     };
   }
 
@@ -774,7 +815,7 @@ export class MahjongGame {
       houtei: boolean;
       chankan: boolean;
       ippatsu?: boolean;
-      onlyKokushiSingle?: boolean;
+      onlyKokushi?: boolean;
     },
   ): ScoreResult | null {
     const r = this.round!;
@@ -793,7 +834,7 @@ export class MahjongGame {
     });
     const score = scoreHand(ctx);
     if (!score.valid) return null;
-    if (opts.onlyKokushiSingle && !isKokushiSingleWait(score)) return null;
+    if (opts.onlyKokushi && !isKokushi(score)) return null;
     return score;
   }
 
@@ -847,7 +888,8 @@ export class MahjongGame {
       if (!r.drawn) return { ok: false, error: '鸣牌后不能立直' };
       if (!p.melds.every((m) => m.type === 'ankan')) return { ok: false, error: '副露后不能立直' };
       if (this.players[seat].points < 1000) return { ok: false, error: '点数不足 1000，不能立直' };
-      if (r.liveWall.length < 4) return { ok: false, error: '牌山剩余不足 4 枚，不能立直' };
+      const minWall = this.riichiWallMinimum();
+      if (r.liveWall.length < minWall) return { ok: false, error: `牌山剩余不足 ${minWall} 枚，不能立直` };
       const rest = removeOne(p.concealed, tile);
       if (!rest) return { ok: false, error: '手牌中没有这张牌' };
       const waits = getWaitsForTiles(rest, p.melds.length, this.constants.sanma);
@@ -879,7 +921,7 @@ export class MahjongGame {
     r.lastDiscardHoutei = houteiDraw;
     r.drawn = null;
 
-    const options = this.buildDiscardOptions(seat, tile, declareRiichi);
+    const options = this.buildDiscardOptions(seat, tile);
     const seats = Object.keys(options).map(Number);
     if (seats.length > 0) {
       r.pending = {
@@ -935,7 +977,7 @@ export class MahjongGame {
     return out;
   }
 
-  private buildDiscardOptions(discarder: number, tile: Tile, riichiDeclaration: boolean): Record<number, CallOption[]> {
+  private buildDiscardOptions(discarder: number, tile: Tile): Record<number, CallOption[]> {
     const r = this.round!;
     const n = this.playerCount;
     const k = kindOf(tile);
@@ -954,7 +996,7 @@ export class MahjongGame {
       });
       if (ron) opts.push({ id: 'ron', type: 'ron', tile, preview: ron });
 
-      if (!riichiDeclaration && !p.riichi) {
+      if (!p.riichi && !r.lastDiscardHoutei) {
         if (countKind(p.concealed, k) >= 2) {
           opts.push({ id: 'pon', type: 'pon', tile });
         }
@@ -1028,6 +1070,7 @@ export class MahjongGame {
 
     if (window.kind === 'discard') {
       if (ronChosen.length > 0) {
+        if (window.riichiDeclaration) this.cancelRiichiOnDeclarationRon(window.from);
         const via: RonVia = 'discard';
         this.settleRonWins(
           ronChosen.map((c) => ({ seat: c.seat, tile: window.tile, score: c.option.preview! })),
@@ -1037,6 +1080,7 @@ export class MahjongGame {
         return;
       }
       if (chosen.length > 0) {
+        this.revealPendingKanDora();
         const n = this.playerCount;
         const priority = (type: CallOption['type']) => (type === 'chi' ? 1 : 2);
         chosen.sort((a, b) => {
@@ -1139,6 +1183,7 @@ export class MahjongGame {
       r.drawn = null;
       r.phase = 'discard';
       this.pushLog(`${this.seatLabel(caller)} 碰 ${tileLabel(tile)}`);
+      this.recordPaoIfTriggered(caller, from, 'pon');
       return;
     }
 
@@ -1163,25 +1208,83 @@ export class MahjongGame {
       }
       r.kanCount += 1;
       r.kansBySeat[caller] += 1;
-      this.revealNextDora();
-      r.liveWall.pop();
+      this.shiftLiveTileToDead();
+      r.pendingKanDora += 1;
+      this.recordPaoIfTriggered(caller, from, 'kan');
       this.drawFor(caller, true);
       r.phase = 'discard';
     }
   }
 
+  private cancelRiichiOnDeclarationRon(seat: number): void {
+    const r = this.round!;
+    const p = r.players[seat];
+    if (!p.riichi) return;
+    this.players[seat].points += 1000;
+    this.riichiSticks = Math.max(0, this.riichiSticks - 1);
+    p.riichi = false;
+    p.doubleRiichi = false;
+    p.ippatsu = false;
+    const last = p.discards[p.discards.length - 1];
+    if (last) last.riichi = false;
+    this.pushLog(`${this.seatLabel(seat)} 立直宣言牌放铳，立直不成立`);
+  }
+
+  private shiftLiveTileToDead(): void {
+    const r = this.round!;
+    const tile = r.liveWall.pop();
+    if (tile !== undefined && this.constants.sanma) r.shiftedDead.push(tile);
+  }
+
+  private recordPaoIfTriggered(caller: number, from: number, via: 'pon' | 'kan'): void {
+    const r = this.round!;
+    if (r.pao[caller]) return;
+    const p = r.players[caller];
+    const openKinds = new Set<number>();
+    for (const m of p.melds) {
+      if (m.type === 'pon' || m.type === 'minkan' || m.type === 'kakan') openKinds.add(m.kind);
+    }
+    if (DRAGON_KINDS.every((k) => openKinds.has(k))) {
+      r.pao[caller] = { seat: caller, from, yaku: 'daisangen', viaMinkan: via === 'kan', kanCount: r.kanCount };
+      this.pushLog(`${this.seatLabel(from)} 对大三元包牌（${this.seatLabel(caller)}）`);
+    } else if (WIND_KINDS.every((k) => openKinds.has(k))) {
+      r.pao[caller] = { seat: caller, from, yaku: 'daisuushii', viaMinkan: via === 'kan', kanCount: r.kanCount };
+      this.pushLog(`${this.seatLabel(from)} 对大四喜包牌（${this.seatLabel(caller)}）`);
+    }
+  }
+
   private revealNextDora(): void {
     const r = this.round!;
-    const idx = r.kanCount * 2;
-    if (idx < r.doraTiles.length) {
-      r.doraIndicators.push(r.doraTiles[idx]);
-      r.uraIndicators.push(r.doraTiles[idx + 1]);
+    const pairNo = r.doraRevealed + 1;
+    if (pairNo > 4) return;
+    const idx = pairNo * 2;
+    let indicator: Tile | undefined;
+    let ura: Tile | undefined;
+    if (idx + 1 < r.doraTiles.length) {
+      indicator = r.doraTiles[idx];
+      ura = r.doraTiles[idx + 1];
+    } else if (r.shiftedDead.length >= 2) {
+      indicator = r.shiftedDead.shift();
+      ura = r.shiftedDead.shift();
+    }
+    if (indicator === undefined || ura === undefined) return;
+    r.doraIndicators.push(indicator);
+    r.uraIndicators.push(ura);
+    r.doraRevealed += 1;
+  }
+
+  private revealPendingKanDora(): void {
+    const r = this.round!;
+    while (r.pendingKanDora > 0) {
+      r.pendingKanDora -= 1;
+      this.revealNextDora();
     }
   }
 
   private afterDiscardPassed(): void {
     const r = this.round!;
     r.pending = null;
+    this.revealPendingKanDora();
     const n = this.playerCount;
 
     if (n === 4 && r.noCallsYet) {
@@ -1399,10 +1502,10 @@ export class MahjongGame {
     p.tempFuriten = false;
     r.kanCount += 1;
     r.kansBySeat[seat] += 1;
+    this.shiftLiveTileToDead();
     this.revealNextDora();
     this.breakIppatsu();
     r.noCallsYet = false;
-    r.liveWall.pop();
     this.pushLog(`${this.seatLabel(seat)} 暗杠 ${kindLabel(kind)}`);
     this.drawFor(seat, true);
   }
@@ -1457,10 +1560,10 @@ export class MahjongGame {
     }
     r.kanCount += 1;
     r.kansBySeat[seat] += 1;
-    this.revealNextDora();
+    this.shiftLiveTileToDead();
+    r.pendingKanDora += 1;
     this.breakIppatsu();
     r.noCallsYet = false;
-    r.liveWall.pop();
     this.pushLog(`${this.seatLabel(seat)} 加杠 ${tileLabel(addedTile)}`);
     this.drawFor(seat, true);
   }
@@ -1496,7 +1599,7 @@ export class MahjongGame {
     p.kita.push('N');
     this.breakIppatsu();
     r.noCallsYet = false;
-    r.liveWall.pop();
+    this.shiftLiveTileToDead();
     this.pushLog(`${this.seatLabel(seat)} 拔北（累计 ${p.kita.length} 枚）`);
     this.drawFor(seat, true);
   }
@@ -1511,8 +1614,9 @@ export class MahjongGame {
         from,
         houtei: false,
         chankan: kind === 'kakan' || kind === 'ankan',
-        ippatsu: false,
-        onlyKokushiSingle: kind === 'ankan',
+        // Robbing a kakan happens before that kan is established, so ippatsu still applies.
+        ippatsu: kind === 'kakan' ? undefined : false,
+        onlyKokushi: kind === 'ankan',
       });
       if (score) {
         options[seat] = [{ id: 'ron', type: 'ron', tile, preview: score }];

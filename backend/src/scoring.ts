@@ -63,6 +63,7 @@ export interface ScoreContext {
   doraIndicators: Tile[];
   uraIndicators: Tile[];
   honba: number;
+  pao?: { from: number; yaku: 'daisangen' | 'daisuushii' } | null;
 }
 
 type WaitType = 'tanki' | 'shanpon' | 'ryanmen' | 'kanchan' | 'penchan';
@@ -158,27 +159,83 @@ function finalizeResult(
   }
 
   const n = ctx.rules.playerCount;
-  const basePayments: Payment[] = [];
-  if (ctx.tsumo) {
+  const tsumoPaymentsFor = (base: number): Payment[] => {
+    if (base <= 0) return [];
+    const out: Payment[] = [];
     for (let s = 0; s < n; s++) {
       if (s === winnerSeat) continue;
       const mult = isDealer ? 2 : s === ctx.dealerSeat ? 2 : 1;
-      basePayments.push({ from: s, amount: ceil100(basePoints * mult) });
+      out.push({ from: s, amount: ceil100(base * mult) });
     }
+    return out;
+  };
+  const ronAmountFor = (base: number): number => (base <= 0 ? 0 : ceil100(base * (isDealer ? 6 : 4)));
+
+  let paoUnits = 0;
+  if (ctx.pao && yakumanUnits > 0) {
+    const paoName = ctx.pao.yaku === 'daisangen' ? '大三元' : '大四喜';
+    for (const y of yakuman) {
+      if (y.name === paoName) paoUnits += y.yakuman;
+    }
+  }
+  const hasPao = Boolean(ctx.pao && paoUnits > 0);
+  const paoFrom = ctx.pao?.from ?? -1;
+
+  let basePayments: Payment[];
+  if (!hasPao) {
+    basePayments = ctx.tsumo
+      ? tsumoPaymentsFor(basePoints)
+      : [{ from: ctx.loserSeat ?? -1, amount: ronAmountFor(basePoints) }];
   } else {
-    const mult = isDealer ? 6 : 4;
-    basePayments.push({ from: ctx.loserSeat ?? -1, amount: ceil100(basePoints * mult) });
+    const paoBase = 8000 * paoUnits;
+    const normalBase = Math.max(0, basePoints - paoBase);
+    const acc = new Map<number, number>();
+    const add = (from: number, amount: number) => {
+      if (amount > 0) acc.set(from, (acc.get(from) ?? 0) + amount);
+    };
+    if (ctx.tsumo) {
+      const paoFull = tsumoPaymentsFor(paoBase).reduce((sum, p) => sum + p.amount, 0);
+      add(paoFrom, paoFull);
+      for (const p of tsumoPaymentsFor(normalBase)) add(p.from, p.amount);
+    } else {
+      const loser = ctx.loserSeat ?? -1;
+      const normalRon = ronAmountFor(normalBase);
+      const paoRon = ronAmountFor(paoBase);
+      if (loser === paoFrom) {
+        add(loser, paoRon + normalRon);
+      } else {
+        const paoShare = Math.ceil(paoRon / 2 / 100) * 100;
+        add(paoFrom, paoShare);
+        add(loser, paoRon - paoShare + normalRon);
+      }
+    }
+    basePayments = [...acc.entries()]
+      .sort((a, b) => a[0] - b[0])
+      .map(([from, amount]) => ({ from, amount }));
   }
 
-  const payments: Payment[] = basePayments.map((p) => ({
-    from: p.from,
-    amount: p.amount + (ctx.tsumo ? ctx.honba * constants.honbaPerPayer : ctx.honba * constants.honbaUnit),
-  }));
+  let payments: Payment[];
+  if (!hasPao) {
+    payments = basePayments.map((p) => ({
+      from: p.from,
+      amount: p.amount + (ctx.tsumo ? ctx.honba * constants.honbaPerPayer : ctx.honba * constants.honbaUnit),
+    }));
+  } else {
+    const acc = new Map<number, number>();
+    for (const p of basePayments) acc.set(p.from, p.amount);
+    const honbaTotal = ctx.honba * (ctx.tsumo ? constants.honbaPerPayer * (n - 1) : constants.honbaUnit);
+    if (honbaTotal > 0) acc.set(paoFrom, (acc.get(paoFrom) ?? 0) + honbaTotal);
+    payments = [...acc.entries()]
+      .sort((a, b) => a[0] - b[0])
+      .map(([from, amount]) => ({ from, amount }));
+  }
   const baseTotal = basePayments.reduce((s, p) => s + p.amount, 0);
   const total = payments.reduce((s, p) => s + p.amount, 0);
 
   let pointsLabel: string;
-  if (ctx.tsumo) {
+  if (hasPao) {
+    pointsLabel = `包牌 ${baseTotal}`;
+  } else if (ctx.tsumo) {
     if (isDealer) {
       pointsLabel = `${basePayments[0]?.amount ?? 0} all`;
     } else {
@@ -656,8 +713,8 @@ export function describeScore(score: ScoreResult): string {
   return parts.join(' ');
 }
 
-export function isKokushiSingleWait(score: ScoreResult): boolean {
-  return score.valid && score.yakuman.some((y) => y.name === '国士无双');
+export function isKokushi(score: ScoreResult): boolean {
+  return score.valid && score.yakuman.some((y) => y.name === '国士无双' || y.name === '国士无双十三面');
 }
 
 /**

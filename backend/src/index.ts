@@ -10,7 +10,7 @@ function envNumber(name: string, fallback: number): number {
 
 const config: Partial<ServerConfig> = {
   port: envNumber('PORT', DEFAULT_CONFIG.port),
-  corsOrigin: process.env.CORS_ORIGIN || DEFAULT_CONFIG.corsOrigin,
+  corsOrigin: process.env.CORS_ORIGIN ?? DEFAULT_CONFIG.corsOrigin,
   botDelayMs: envNumber('BOT_DELAY_MS', DEFAULT_CONFIG.botDelayMs),
   resultDelayMs: envNumber('RESULT_DELAY_MS', DEFAULT_CONFIG.resultDelayMs),
   callTimeoutMs: envNumber('CALL_TIMEOUT_MS', DEFAULT_CONFIG.callTimeoutMs),
@@ -19,8 +19,12 @@ const config: Partial<ServerConfig> = {
   roomIdleCleanupMs: envNumber('ROOM_IDLE_CLEANUP_MS', DEFAULT_CONFIG.roomIdleCleanupMs),
   sweepIntervalMs: envNumber('SWEEP_INTERVAL_MS', DEFAULT_CONFIG.sweepIntervalMs),
   adminUsername: process.env.ADMIN_USERNAME || DEFAULT_CONFIG.adminUsername,
-  adminPassword: process.env.ADMIN_PASSWORD || DEFAULT_CONFIG.adminPassword,
+  adminPassword: process.env.ADMIN_PASSWORD ?? DEFAULT_CONFIG.adminPassword,
   sessionDays: envNumber('AUTH_SESSION_DAYS', DEFAULT_CONFIG.sessionDays),
+  authRateLimitMax: envNumber('AUTH_RATE_LIMIT_MAX', DEFAULT_CONFIG.authRateLimitMax),
+  authRateLimitWindowMs: envNumber('AUTH_RATE_LIMIT_WINDOW_MS', DEFAULT_CONFIG.authRateLimitWindowMs),
+  loginMaxFailures: envNumber('LOGIN_MAX_FAILURES', DEFAULT_CONFIG.loginMaxFailures),
+  loginLockMs: envNumber('LOGIN_LOCK_MS', DEFAULT_CONFIG.loginLockMs),
 };
 
 async function main(): Promise<void> {

@@ -32,6 +32,10 @@ function rig(
   r.lastDiscard = null;
   r.kanCount = 0;
   r.kansBySeat = new Array<number>(g.playerCount).fill(0);
+  r.pendingKanDora = 0;
+  r.doraRevealed = 0;
+  r.shiftedDead = [];
+  r.pao = new Array(g.playerCount).fill(null);
   r.noCallsYet = true;
   for (let s = 0; s < g.playerCount; s++) {
     const p = r.players[s];
@@ -264,7 +268,7 @@ describe('directed rules: riichi, ankan, kita, chankan', () => {
       g,
       [
         ['E', 'E', 'E', 'E', '1m', '2m', '3m', '3p', '4p', '5p', '6s', '7s', '8s', '9s'],
-        JUNK_13,
+        ['1p', '2p', '3p', '4p', '5p', '6p', '7s', '8s', '9s', 'P', 'P', 'F', 'F'],
         ['1p', '1p', '4p', '4p', '7p', '7p', '1s', '1s', '6s', '6s', 'F', 'F', 'C'],
         ['9m', '9m', '5m', '5m', '5s', '5s', '8p', '8p', 'E', 'E', 'S', 'S', 'P'],
       ],
@@ -307,6 +311,7 @@ describe('directed rules: riichi, ankan, kita, chankan', () => {
     const r = g.round!;
     const liveBefore = r.liveWall.length;
     const rinshanBefore = r.rinshan.length;
+    r.rinshan[r.rinshan.length - 1] = '2p';
     const actions = g.getActions(0);
     expect(actions.canKita).toBe(true);
     const res = g.act(0, { type: 'kita' });

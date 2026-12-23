@@ -5,6 +5,7 @@ import { DEFAULT_CONFIG, RoomManager, type ServerConfig } from './rooms';
 import { Database, dbConfigFromEnv } from './db';
 import { AuthService, HttpError, type AuthUser, type RequestMeta } from './auth';
 import { HistoryService } from './history';
+import { FixedWindowLimiter } from './rateLimit';
 
 export interface BuiltServer {
   app: express.Express;
@@ -77,6 +78,8 @@ export async function buildServer(partial: Partial<ServerConfig> = {}, deps: Bui
     sessionDays: config.sessionDays,
     adminUsername: config.adminUsername,
     adminPassword: config.adminPassword,
+    loginMaxFailures: config.loginMaxFailures,
+    loginLockMs: config.loginLockMs,
   });
   await auth.seedAdmin();
   const history = new HistoryService(db);
@@ -84,14 +87,58 @@ export async function buildServer(partial: Partial<ServerConfig> = {}, deps: Bui
   const app = express();
   app.disable('x-powered-by');
   app.use(express.json({ limit: '32kb' }));
-
-  const allowedOrigin = config.corsOrigin === '*' ? '*' : config.corsOrigin.split(',')[0].trim();
   app.use((req, res, next) => {
-    res.setHeader('Access-Control-Allow-Origin', allowedOrigin);
-    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
-    res.setHeader('Access-Control-Allow-Methods', 'GET,POST,OPTIONS');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('X-Frame-Options', 'DENY');
+    res.setHeader('Referrer-Policy', 'no-referrer');
+    res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+    res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
+    res.setHeader('Content-Security-Policy', "default-src 'none'; frame-ancestors 'none'");
+    res.setHeader('Cache-Control', 'no-store');
+    next();
+  });
+
+  const corsOrigins = config.corsOrigin
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+  const allowAnyOrigin = corsOrigins.includes('*');
+  app.use((req, res, next) => {
+    const origin = req.headers.origin;
+    if (origin && corsOrigins.length > 0 && (allowAnyOrigin || corsOrigins.includes(origin))) {
+      res.setHeader('Access-Control-Allow-Origin', allowAnyOrigin ? '*' : origin);
+      if (!allowAnyOrigin) res.setHeader('Vary', 'Origin');
+      res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+      res.setHeader('Access-Control-Allow-Methods', 'GET,POST,OPTIONS');
+    }
     if (req.method === 'OPTIONS') {
-      res.sendStatus(204);
+      if (corsOrigins.length === 0 || !origin || allowAnyOrigin || corsOrigins.includes(origin)) {
+        res.sendStatus(204);
+      } else {
+        res.sendStatus(403);
+      }
+      return;
+    }
+    next();
+  });
+
+  const authLimiter = new FixedWindowLimiter(config.authRateLimitMax, config.authRateLimitWindowMs);
+  const rateLimitedAuthPaths = new Set(['/login', '/register', '/guest']);
+  app.use('/api/auth', (req, res, next) => {
+    if (req.method !== 'POST' || !rateLimitedAuthPaths.has(req.path)) {
+      next();
+      return;
+    }
+    const meta = clientMeta(req);
+    const decision = authLimiter.check(`${meta.ip ?? 'unknown'}:${req.path}`);
+    if (!decision.allowed) {
+      res.setHeader('Retry-After', String(decision.retryAfterSec));
+      res.status(429).json({ ok: false, error: '请求过于频繁，请稍后再试' });
+      void auth.logBehavior({
+        action: 'auth_rate_limited',
+        detail: { path: req.path },
+        ...meta,
+      });
       return;
     }
     next();
@@ -289,9 +336,12 @@ export async function buildServer(partial: Partial<ServerConfig> = {}, deps: Bui
   // --------------------------- Socket.IO -----------------------------
 
   const httpServer = createHttpServer(app);
-  const corsOrigins = config.corsOrigin === '*' ? true : config.corsOrigin.split(',').map((s) => s.trim());
+  const socketCors =
+    corsOrigins.length > 0
+      ? { origin: allowAnyOrigin ? true : corsOrigins, methods: ['GET', 'POST'] }
+      : undefined;
   const io = new IOServer(httpServer, {
-    cors: { origin: corsOrigins, methods: ['GET', 'POST'] },
+    ...(socketCors ? { cors: socketCors } : {}),
     pingInterval: 20000,
     pingTimeout: 20000,
   });
